@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#1b1622" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f7f4fb" media="(prefers-color-scheme: light)">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Chat">
+<link rel="manifest" href="/static/manifest.webmanifest">
+<link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/static/icon-192.png">
+<link rel="stylesheet" href="/static/style.css">
+<title>Chat</title>
+</head>
+<body>
+<div id="app">
+  <header class="bar">
+    <button id="btn-threads" class="icon" aria-label="對話串">
+      <svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+    </button>
+    <button id="thread-title" class="title" title="點一下改名">Chat</button>
+    <button id="btn-usage" class="icon" aria-label="用量">
+      <svg viewBox="0 0 24 24"><path d="M5 20V10M12 20V4M19 20v-7"/></svg>
+    </button>
+  </header>
+
+  <main id="scroller">
+    <div id="top-sentinel"></div>
+    <div id="loading-more" hidden>載入更早的訊息…</div>
+    <div id="messages"></div>
+    <div id="empty" hidden>還沒有訊息，說點什麼吧。</div>
+  </main>
+
+  <footer class="composer">
+    <div id="previews"></div>
+    <div class="row">
+      <label class="icon attach" aria-label="附加圖片">
+        <input id="file" type="file" accept="image/*" multiple hidden>
+        <svg viewBox="0 0 24 24"><path d="M21 12.5l-8.2 8.2a5 5 0 01-7.1-7.1l8.5-8.5a3.3 3.3 0 014.7 4.7l-8.5 8.5a1.7 1.7 0 01-2.4-2.4l7.8-7.8"/></svg>
+      </label>
+      <textarea id="input" rows="1" placeholder="輸入訊息" enterkeyhint="send"></textarea>
+      <button id="send" class="icon send" aria-label="送出">
+        <svg viewBox="0 0 24 24"><path d="M5 12h13M12 5l7 7-7 7"/></svg>
+      </button>
+    </div>
+  </footer>
+</div>
+
+<aside id="drawer" hidden>
+  <div class="drawer-panel">
+    <div class="drawer-head">
+      <span>對話串</span>
+      <button id="btn-new" class="pill">＋ 新對話</button>
+    </div>
+    <ul id="thread-list"></ul>
+  </div>
+  <div class="scrim" data-close></div>
+</aside>
+
+<aside id="usage" hidden>
+  <div class="sheet">
+    <div class="sheet-head"><span>用量與費用</span><button class="icon" data-close aria-label="關閉">✕</button></div>
+    <div id="usage-body">載入中…</div>
+  </div>
+  <div class="scrim" data-close></div>
+</aside>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

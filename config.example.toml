@@ -1,0 +1,78 @@
+# 複製成 config.toml 後修改。config.toml 只放在伺服器電腦上，不要上傳到 GitHub（已列在 .gitignore）。
+
+[character]
+# 角色的名字：顯示在網頁標題、新對話串的預設名稱、摘要與匯出的逐字稿裡
+name = 'Aki'
+
+[paths]
+# 資料庫、圖片、角色設定、記憶都放這裡（Windows 路徑請用單引號，例如 'D:\companion\data'）
+data_dir = 'data'
+# [1] 角色設定（system prompt），相對於 data_dir 也可以
+persona_file = 'persona.md'
+# [2] 核心記憶，常駐、依序合併，可以放多個檔
+# .txt/.md 原文照放；.json 是字串陣列（或含 "content"/"text" 的物件陣列），會加上編號
+core_memory_files = ['profile.md', 'core_memories.txt']
+# [5] 檢索用的記憶條目：.txt 一行一條（行首編號會去掉），或 .json 字串陣列
+retrieval_memories_file = 'retrieval_memories.txt'
+# [5] 檢索用的文件資料夾（.md/.txt，例如信件、日記），依段落切成約 1,000 tokens 一段
+documents_dir = 'documents'
+
+[server]
+# 預設只聽本機，再用 `tailscale serve` 對 tailnet 提供 HTTPS（見 README）
+host = '127.0.0.1'
+port = 8765
+
+[model]
+# provider: "openai_responses"（正式）、"openai_chat"（OpenAI 相容的本地模型）、"fake"（測試）
+provider = 'openai_responses'
+name = 'gpt-6-sol'
+reasoning_effort = 'high'
+# 推理摘要："auto" / "detailed" / ""（空字串=不要求）。組織未驗證時要求摘要會報錯，所以預設不開
+reasoning_summary = ''
+base_url = 'https://api.openai.com/v1'
+# API key 建議用環境變數 OPENAI_API_KEY；也可以寫在這裡（這個檔案不會送到手機）
+api_key = ''
+max_output_tokens = 32000
+timeout_seconds = 600
+# 送進模型的角色名稱：人設放 system，長期記憶與摘要放 developer
+persona_role = 'system'
+# explicit 快取斷點：加在 [2] 結尾與 [4] 結尾（最後一則使用者訊息）。清空成 {} 就不放斷點
+cache_breakpoint = { mode = 'explicit', ttl = '12h' }
+
+# 原樣合併進 Responses API 請求的額外欄位（快取設定放這裡，日後 API 改名不用改程式）
+[model.extra_body]
+prompt_cache_options = { mode = 'explicit', ttl = '12h' }
+
+[context]
+# 整包輸入的上限 / 下限（tokens）。超過上限時一次砍回下限
+upper_tokens = 240000
+lower_tokens = 120000
+# 一次交給模型摘要的最大原文長度；被砍的那塊更大時會分段摘要
+summary_chunk_tokens = 60000
+# 摘要區 [3] 的總長度上限。摘要累積超過時，把較舊的幾段合併重寫成一段（也只在截斷時發生）
+summary_budget_tokens = 30000
+# 摘要請求的推理強度（摘要不需要 high，省錢）
+summary_reasoning_effort = 'medium'
+# 使用者訊息前的時間戳格式（台北時間）
+timestamp_format = '[%Y-%m-%d %H:%M]'
+timezone = 'Asia/Taipei'
+
+[retrieval]
+enabled = true
+# qwen3：本地 Qwen3-Embedding-0.6B（第一次啟動會從 Hugging Face 下載約 1.2GB）；hash：測試用
+embedder = 'qwen3'
+model = 'Qwen/Qwen3-Embedding-0.6B'
+device = ''            # 空字串自動選；有 NVIDIA 顯卡可填 'cuda'
+memory_top_k = 10      # 記憶條目＋文件，每輪最多幾段（規格 8～12）
+history_top_k = 3      # 舊對話每輪最多幾段（一輪一段）
+history_neighbors = 1  # 撈到舊對話時，前後各帶幾輪
+min_similarity = 0.35  # 相似度低於這個就不放。用 `python -m app.tools search "..."` 看分數再調
+max_chunk_tokens = 1000
+max_tokens = 7000      # [5] 總長度上限
+
+[pricing]
+# 每百萬 tokens 的美元單價。第一次呼叫後用帳單核對（待決事項）
+input = 2.0
+cached_read = 0.2
+cache_write = 5.0   # 12 小時快取的寫入價
+output = 10.0

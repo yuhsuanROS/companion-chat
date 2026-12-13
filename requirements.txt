@@ -1,0 +1,11 @@
+fastapi>=0.110
+uvicorn[standard]>=0.29
+httpx>=0.27
+python-multipart>=0.0.9
+# 選用：裝了就用它估 token，沒裝就用字數估算（只影響第一輪的估計，之後以 API usage 校正）
+tiktoken>=0.7
+tzdata>=2024.1  # Windows 沒有內建時區資料，zoneinfo 需要它
+numpy>=1.26
+# F14 檢索：本地 Qwen3-Embedding-0.6B（會一起裝 PyTorch）
+sentence-transformers>=3.0
+transformers>=4.51  # Qwen3-Embedding 需要

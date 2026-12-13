@@ -1,0 +1,17 @@
+config.toml
+.venv/
+__pycache__/
+data/
+logs/*.log
+*.db
+*.sqlite*
+backups/
+*.zip
+core_memories*.txt
+retrieval_memories*.txt
+長期記憶/
+start_hidden.vbs
+documents/
+persona*.md
+persona*.txt
+profile*.md

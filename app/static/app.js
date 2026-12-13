@@ -1,0 +1,399 @@
+"use strict";
+const $ = (s) => document.querySelector(s);
+const state = {
+  threadId: null, threads: [], oldestId: null, hasMore: false, loadingMore: false,
+  busy: false, name: "Chat", pendingImages: [], cutId: 0, lastDay: null, firstDay: null,
+};
+const scroller = $("#scroller"), list = $("#messages"), input = $("#input"), sendBtn = $("#send");
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts });
+  if (!res.ok) {
+    let msg = res.statusText;
+    try { msg = (await res.json()).detail || msg; } catch {}
+    throw new Error(msg);
+  }
+  return res.json();
+}
+
+// ---------- 對話串 ----------
+async function loadThreads() {
+  state.threads = await api("/api/threads");
+  renderThreadList();
+}
+function renderThreadList() {
+  const ul = $("#thread-list");
+  ul.innerHTML = "";
+  for (const t of state.threads) {
+    const li = document.createElement("li");
+    if (t.id === state.threadId) li.className = "active";
+    li.innerHTML = `<div class="t"></div><div class="s"></div>`;
+    li.querySelector(".t").textContent = t.title;
+    li.querySelector(".s").textContent =
+      `${t.message_count} 則 · ${fmtDate(t.updated_at)}${t.source === "chatgpt" ? " · 匯入" : ""}${t.running ? " · 回覆中" : ""}`;
+    li.onclick = () => { closeAside(); openThread(t.id); };
+    ul.appendChild(li);
+  }
+}
+async function newThread() {
+  const title = prompt("新對話串的名稱", "新的對話");
+  if (title === null) return;
+  const t = await api("/api/threads", { method: "POST", body: JSON.stringify({ title }) });
+  await loadThreads();
+  closeAside();
+  openThread(t.id);
+}
+async function renameThread() {
+  if (!state.threadId) return;
+  const cur = state.threads.find((t) => t.id === state.threadId);
+  const title = prompt("改名", cur ? cur.title : "");
+  if (!title) return;
+  await api(`/api/threads/${state.threadId}`, { method: "PATCH", body: JSON.stringify({ title }) });
+  await loadThreads();
+  setTitle();
+}
+function setTitle() {
+  const t = state.threads.find((t) => t.id === state.threadId);
+  $("#thread-title").textContent = t ? t.title : state.name;
+  document.title = t ? `${t.title} · ${state.name}` : state.name;
+}
+
+async function openThread(id) {
+  state.threadId = id;
+  try { localStorage.setItem("thread", String(id)); } catch {}
+  list.innerHTML = "";
+  state.oldestId = null; state.hasMore = false; state.lastDay = null; state.firstDay = null;
+  setTitle(); renderThreadList();
+  const info = await api(`/api/threads/${id}`);
+  state.cutId = info.cut_message_id;
+  await loadPage(true);
+  if (info.running) attachStream();
+}
+
+// ---------- 訊息（F1：往上捲動分頁載入）----------
+async function loadPage(initial) {
+  if (state.loadingMore) return;
+  state.loadingMore = true;
+  $("#loading-more").hidden = initial;
+  const tid = state.threadId;
+  const q = state.oldestId ? `?before=${state.oldestId}&limit=50` : "?limit=50";
+  try {
+    const data = await api(`/api/threads/${tid}/messages${q}`);
+    if (tid !== state.threadId) return;
+    state.hasMore = data.has_more;
+    if (!data.messages.length) { $("#empty").hidden = !initial || list.children.length > 0; return; }
+    $("#empty").hidden = true;
+    const prevHeight = scroller.scrollHeight, prevTop = scroller.scrollTop;
+    const frag = document.createDocumentFragment();
+    let day = null;
+    for (const m of data.messages) {
+      const d = m.local_time.slice(0, 10);
+      if (d !== day) { frag.appendChild(dayDivider(d)); day = d; }
+      frag.appendChild(renderMsg(m));
+      if (m.id === state.cutId) frag.appendChild(cutDivider());
+    }
+    // 接縫：上一頁最早那天如果和這頁最後一天相同，移除重複的日期分隔
+    if (!initial && state.firstDay === day) {
+      const firstDiv = list.querySelector(".day-divider");
+      if (firstDiv) firstDiv.remove();
+    }
+    state.firstDay = data.messages[0].local_time.slice(0, 10);
+    if (initial) state.lastDay = day;
+    list.prepend(frag);
+    state.oldestId = data.messages[0].id;
+    if (initial) scrollToBottom();
+    else scroller.scrollTop = prevTop + (scroller.scrollHeight - prevHeight);
+  } finally {
+    state.loadingMore = false;
+    $("#loading-more").hidden = true;
+  }
+}
+new IntersectionObserver((entries) => {
+  if (entries[0].isIntersecting && state.hasMore && !state.loadingMore) loadPage(false);
+}, { root: scroller, rootMargin: "600px 0px 0px 0px" }).observe($("#top-sentinel"));
+
+function dayDivider(d) {
+  const el = document.createElement("div");
+  el.className = "day-divider"; el.textContent = d;
+  return el;
+}
+function cutDivider() {
+  const el = document.createElement("div");
+  el.className = "cut-divider"; el.textContent = "以上已摘要，原文不在角色的上下文裡";
+  return el;
+}
+function renderMsg(m) {
+  const el = document.createElement("div");
+  el.className = `msg ${m.role}` + (m.id && m.id <= state.cutId ? " out" : "") + (m.status === "failed" ? " failed" : "");
+  el.dataset.id = m.id;
+  const b = document.createElement("div");
+  b.className = "bubble";
+  for (const img of m.images || []) {
+    const i = document.createElement("img");
+    i.loading = "lazy"; i.src = `/api/images/${encodeURIComponent(img)}`; i.alt = "";
+    b.appendChild(i);
+  }
+  if (m.content) {
+    if (m.role === "assistant") { const span = document.createElement("span"); setRich(span, m.content); b.appendChild(span); }
+    else b.appendChild(document.createTextNode(m.content));
+  }
+  el.appendChild(b);
+  const meta = document.createElement("div");
+  meta.className = "meta";
+  meta.textContent = (m.local_time || "").slice(11, 16) + (m.status === "pending" ? " · 等待回覆" : "");
+  el.appendChild(meta);
+  if (m.status === "failed") addRetry(el, m);
+  return el;
+}
+function addRetry(el, m) {
+  el.classList.add("failed");
+  el.querySelectorAll(".err,.retry").forEach((x) => x.remove());
+  const e = document.createElement("div");
+  e.className = "err"; e.textContent = `送出失敗：${m.error || "未知錯誤"}`;
+  el.appendChild(e);
+  const isLast = !el.nextElementSibling || !list.contains(el.nextElementSibling);
+  const btn = document.createElement("button");
+  btn.className = "retry"; btn.textContent = "重送";
+  btn.onclick = () => retry(m.id, el);
+  el.appendChild(btn);
+  if (!isLast) btn.hidden = true;
+}
+// 角色的回覆：只轉換 **粗體**，其餘照原文顯示（先跳脫 HTML，避免內容被當成標籤）
+function esc(t) { return t.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
+function setRich(el, text) {
+  el.innerHTML = esc(text).replace(/\*\*([^*\n][^*]*?)\*\*/g, "<strong>$1</strong>");
+}
+function scrollToBottom() { scroller.scrollTop = scroller.scrollHeight; }
+function nearBottom() { return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 120; }
+
+function appendLive(m) {
+  const d = m.local_time.slice(0, 10);
+  if (d !== state.lastDay) { list.appendChild(dayDivider(d)); state.lastDay = d; }
+  const el = renderMsg(m);
+  list.appendChild(el);
+  $("#empty").hidden = true;
+  // 新訊息出現後，舊的失敗訊息就不能再重送
+  list.querySelectorAll(".retry").forEach((b) => { if (!el.contains(b)) b.hidden = true; });
+  return el;
+}
+
+// ---------- 送出與串流（F8 / F9）----------
+function nowLocal() {
+  const d = new Date(), p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+async function send() {
+  if (state.busy || !state.threadId) return;
+  if (state.pendingImages.some((p) => !p.name)) return alert("圖片還在上傳");
+  const content = input.value.trim();
+  const images = state.pendingImages.map((p) => p.name);
+  if (!content && !images.length) return;
+  input.value = ""; autosize();
+  state.pendingImages = []; renderPreviews();
+  const tempEl = appendLive({ id: 0, role: "user", content, images, local_time: nowLocal(), status: "pending" });
+  scrollToBottom();
+  await runStream(`/api/threads/${state.threadId}/messages`, { content, images }, tempEl);
+}
+async function retry(mid, el) {
+  if (state.busy) return;
+  el.classList.remove("failed");
+  el.querySelectorAll(".err,.retry").forEach((x) => x.remove());
+  await runStream(`/api/messages/${mid}/retry`, null, el);
+}
+async function attachStream() {
+  if (state.busy) return;
+  const els = list.querySelectorAll(".msg.user");
+  await runStream(`/api/threads/${state.threadId}/stream`, undefined, els[els.length - 1] || null, "GET");
+}
+
+function thinkingBubble() {
+  const el = document.createElement("div");
+  el.className = "msg assistant live";
+  el.innerHTML = `<div class="reasoning" hidden></div><div class="bubble"><span class="thinking"><span class="dots"><span></span><span></span><span></span></span><span class="label">思考中</span></span></div><div class="meta"></div>`;
+  list.appendChild(el);
+  return el;
+}
+
+async function runStream(url, body, userEl, method = "POST") {
+  state.busy = true; sendBtn.disabled = true;
+  const tid = state.threadId;
+  const live = thinkingBubble();
+  if (nearBottom()) scrollToBottom();
+  const label = live.querySelector(".label"), bubble = live.querySelector(".bubble"), reasoning = live.querySelector(".reasoning");
+  const started = Date.now();
+  let phase = "思考中", text = "", finished = false;
+  const timer = setInterval(() => {
+    if (!text) label.textContent = `${phase} ${Math.round((Date.now() - started) / 1000)} 秒`;
+  }, 1000);
+  const fail = (msg, userMsg) => {
+    live.remove();
+    if (userEl) addRetry(userEl, userMsg || { id: +userEl.dataset.id, error: msg });
+  };
+  try {
+    const res = await fetch(url, { method, headers: { "Content-Type": "application/json" },
+      body: body === undefined ? undefined : body === null ? "{}" : JSON.stringify(body) });
+    if (!res.ok) {
+      let msg = res.statusText; try { msg = (await res.json()).detail || msg; } catch {}
+      throw new Error(msg);
+    }
+    const reader = res.body.getReader(), dec = new TextDecoder();
+    let buf = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf("\n\n")) >= 0) {
+        const chunk = buf.slice(0, idx); buf = buf.slice(idx + 2);
+        const line = chunk.split("\n").find((l) => l.startsWith("data:"));
+        if (!line) continue;
+        const ev = JSON.parse(line.slice(5));
+        if (tid !== state.threadId) continue;
+        if (ev.type === "status") {
+          phase = { summarizing: `整理較早的對話（${ev.count} 則）`, indexing: "建立記憶索引",
+                    retrieving: "回想中", preparing: "準備中" }[ev.state] || "思考中";
+        } else if (ev.type === "reasoning") {
+          reasoning.hidden = false; reasoning.textContent += ev.text;
+        } else if (ev.type === "delta") {
+          const stick = nearBottom();
+          if (!text) bubble.textContent = "";
+          text += ev.text; setRich(bubble, text);
+          if (stick) scrollToBottom();
+        } else if (ev.type === "done") {
+          finished = true;
+          if (userEl && ev.user_message) {
+            userEl.dataset.id = ev.user_message.id;
+            userEl.querySelector(".meta").textContent = ev.user_message.local_time.slice(11, 16);
+          }
+          live.remove();
+          const m = ev.message;
+          const stick = nearBottom();
+          appendLive(m);
+          if (stick) scrollToBottom();
+        } else if (ev.type === "error") {
+          finished = true;
+          fail(ev.error, ev.user_message);
+        }
+      }
+    }
+    if (!finished) throw new Error("連線中斷，回覆可能還在伺服器上產生，稍後重新整理看看");
+  } catch (e) {
+    if (tid === state.threadId) fail(e.message);
+  } finally {
+    clearInterval(timer);
+    state.busy = false; sendBtn.disabled = false;
+    loadThreads().catch(() => {});
+  }
+}
+
+// ---------- 圖片（F13）----------
+$("#file").addEventListener("change", async (e) => {
+  for (const f of e.target.files) {
+    const item = { url: URL.createObjectURL(f), name: null };
+    state.pendingImages.push(item); renderPreviews();
+    const fd = new FormData(); fd.append("file", f);
+    try {
+      const res = await fetch("/api/uploads", { method: "POST", body: fd });
+      if (!res.ok) throw new Error((await res.json()).detail);
+      item.name = (await res.json()).name;
+    } catch (err) {
+      alert(`圖片上傳失敗：${err.message}`);
+      state.pendingImages = state.pendingImages.filter((p) => p !== item);
+    }
+    renderPreviews();
+  }
+  e.target.value = "";
+});
+function renderPreviews() {
+  const box = $("#previews"); box.innerHTML = "";
+  for (const p of state.pendingImages) {
+    const d = document.createElement("div");
+    d.className = "preview" + (p.name ? "" : " uploading");
+    d.innerHTML = `<img alt=""><button aria-label="移除">✕</button>`;
+    d.querySelector("img").src = p.url;
+    d.querySelector("button").onclick = () => { state.pendingImages = state.pendingImages.filter((x) => x !== p); renderPreviews(); };
+    box.appendChild(d);
+  }
+}
+
+// ---------- 用量（F10）----------
+const usd = (n) => "$" + (n || 0).toFixed(n >= 10 ? 2 : 3);
+const k = (n) => (n || 0) >= 1000 ? ((n / 1000).toFixed(n >= 100000 ? 0 : 1) + "K") : String(n || 0);
+async function openUsage() {
+  $("#usage").hidden = false;
+  const body = $("#usage-body");
+  body.textContent = "載入中…";
+  const [u, info] = await Promise.all([api("/api/usage"), state.threadId ? api(`/api/threads/${state.threadId}`) : null]);
+  const t = u.total;
+  const month = u.months[0];
+  const hit = t.input ? Math.round((t.cached / t.input) * 100) : 0;
+  let html = `<div class="cards">
+    <div class="card"><div class="k">累計費用</div><div class="v">${usd(t.cost)}</div></div>
+    <div class="card"><div class="k">本月（${month ? month.month : "-"}）</div><div class="v">${usd(month ? month.cost : 0)}</div></div>
+    <div class="card"><div class="k">請求次數</div><div class="v">${t.n}</div></div>
+    <div class="card"><div class="k">快取命中</div><div class="v">${hit}%</div></div></div>`;
+  if (info) {
+    const pct = Math.min(100, Math.round((info.context_estimate / info.upper_tokens) * 100));
+    html += `<h4>這條對話串的上下文</h4><div class="ctxbar"><div style="width:${pct}%"></div></div>
+      <div class="small">約 ${k(info.context_estimate)} / 上限 ${k(info.upper_tokens)}（超過時一次砍回 ${k(info.lower_tokens)}）· 摘要 ${info.summaries.length} 段</div>`;
+  }
+  html += `<h4>累計 token</h4><table><tr><th></th><th>輸入</th><th>快取讀</th><th>快取寫</th><th>輸出</th><th>費用</th></tr>
+    <tr><td>聊天</td><td>${k(u.chat.input)}</td><td>${k(u.chat.cached)}</td><td>${k(u.chat.cache_write)}</td><td>${k(u.chat.output)}</td><td>${usd(u.chat.cost)}</td></tr>
+    <tr><td>摘要</td><td>${k(u.summary.input)}</td><td>${k(u.summary.cached)}</td><td>${k(u.summary.cache_write)}</td><td>${k(u.summary.output)}</td><td>${usd(u.summary.cost)}</td></tr></table>`;
+  html += `<h4>每日</h4><table><tr><th>日期</th><th>次數</th><th>輸入</th><th>快取讀</th><th>輸出</th><th>費用</th></tr>` +
+    u.days.map((d) => `<tr><td>${d.day.slice(5)}</td><td>${d.n}</td><td>${k(d.input)}</td><td>${k(d.cached)}</td><td>${k(d.output)}</td><td>${usd(d.cost)}</td></tr>`).join("") + `</table>`;
+  html += `<h4>最近的請求</h4><table><tr><th>時間</th><th>類型</th><th>輸入</th><th>快取讀</th><th>輸出</th><th>費用</th></tr>` +
+    u.recent.map((r) => `<tr><td>${fmtDate(r.created_at, true)}</td><td>${r.kind === "chat" ? "聊天" : "摘要"}</td><td>${k(r.input_tokens)}</td><td>${k(r.cached_tokens)}</td><td>${k(r.output_tokens)}</td><td>${usd(r.cost)}</td></tr>`).join("") + `</table>`;
+  html += `<p class="small">費用依 config.toml 的單價估算，請以 OpenAI 帳單為準。</p>`;
+  body.innerHTML = html;
+}
+
+// ---------- 雜項 ----------
+function fmtDate(iso, withTime) {
+  const d = new Date(iso), p = (n) => String(n).padStart(2, "0");
+  const s = `${d.getMonth() + 1}/${d.getDate()}`;
+  return withTime ? `${s} ${p(d.getHours())}:${p(d.getMinutes())}` : s;
+}
+function autosize() { input.style.height = "auto"; input.style.height = Math.min(input.scrollHeight, window.innerHeight * 0.4) + "px"; }
+function closeAside() { document.querySelectorAll("aside").forEach((a) => (a.hidden = true)); }
+
+input.addEventListener("input", autosize);
+input.addEventListener("keydown", (e) => {
+  // 桌機：Enter 送出、Shift+Enter 換行；手機輸入法組字中不送出
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing && !matchMedia("(pointer: coarse)").matches) {
+    e.preventDefault(); send();
+  }
+});
+sendBtn.onclick = send;
+$("#btn-threads").onclick = () => { $("#drawer").hidden = false; loadThreads(); };
+$("#btn-new").onclick = newThread;
+$("#thread-title").onclick = renameThread;
+$("#btn-usage").onclick = () => openUsage().catch((e) => ($("#usage-body").textContent = e.message));
+document.querySelectorAll("[data-close]").forEach((el) => (el.onclick = closeAside));
+document.addEventListener("visibilitychange", async () => {
+  // 回到前景時：如果回覆在背景已經完成，重新載入；仍在產生就接回串流
+  if (document.visibilityState !== "visible" || state.busy || !state.threadId) return;
+  const info = await api(`/api/threads/${state.threadId}`).catch(() => null);
+  if (!info) return;
+  if (info.running) attachStream();
+  else {
+    const last = list.querySelector(".msg:last-of-type");
+    const data = await api(`/api/threads/${state.threadId}/messages?limit=1`).catch(() => null);
+    if (data && data.messages[0] && (!last || +last.dataset.id !== data.messages[0].id)) openThread(state.threadId);
+  }
+});
+
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
+
+(async function init() {
+  try { state.name = (await api("/api/config")).character_name || state.name; } catch {}
+  await loadThreads();
+  let saved = null;
+  try { saved = +localStorage.getItem("thread"); } catch {}
+  let target = state.threads.find((t) => t.id === saved) || state.threads[0];
+  if (!target) {
+    target = await api("/api/threads", { method: "POST", body: JSON.stringify({ title: state.name }) });
+    await loadThreads();
+  }
+  openThread(target.id);
+})();
