@@ -6,7 +6,7 @@ from typing import Any, AsyncIterator
 
 import httpx
 
-from .base import ChatMessage, ProviderError, StreamEvent, Usage
+from .base import ChatMessage, ProviderError, StreamEvent, Usage, api_error
 
 
 class OpenAIChatProvider:
@@ -45,7 +45,8 @@ class OpenAIChatProvider:
             async with client.stream("POST", f"{self.base_url}/chat/completions", json=body,
                                      headers=headers) as resp:
                 if resp.status_code >= 400:
-                    raise ProviderError(f"HTTP {resp.status_code}: {(await resp.aread())[:2000]!r}")
+                    detail = (await resp.aread()).decode("utf-8", "replace")[:2000]
+                    raise api_error(f"HTTP {resp.status_code}: {detail}")
                 yield StreamEvent("thinking")
                 async for line in resp.aiter_lines():
                     if not line.startswith("data:"):
@@ -55,6 +56,8 @@ class OpenAIChatProvider:
                         yield StreamEvent("done", "".join(parts), usage)
                         return
                     data = json.loads(payload)
+                    if data.get("error"):
+                        raise api_error(json.dumps(data["error"], ensure_ascii=False)[:2000], usage)
                     for ch in data.get("choices") or []:
                         d = (ch.get("delta") or {}).get("content")
                         if d:

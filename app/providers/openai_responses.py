@@ -6,7 +6,7 @@ from typing import Any, AsyncIterator
 
 import httpx
 
-from .base import ChatMessage, ProviderError, StreamEvent, Usage
+from .base import ChatMessage, ProviderError, StreamEvent, Usage, api_error
 
 
 def _to_input(messages: list[ChatMessage], breakpoint: dict | None = None) -> list[dict[str, Any]]:
@@ -88,6 +88,16 @@ class OpenAIResponsesProvider:
         body.update(self.extra_body)
         return body
 
+    async def count_tokens(self, messages: list[ChatMessage]) -> int:
+        """官方的準確計數（含格式 token 與圖片）。"""
+        body = {"model": self.model_name, "input": _to_input(messages)}
+        headers = {"Authorization": f"Bearer {self.api_key}"}
+        async with httpx.AsyncClient(timeout=30, transport=self.transport) as client:
+            resp = await client.post(f"{self.base_url}/responses/input_tokens", json=body, headers=headers)
+            if resp.status_code >= 400:
+                raise api_error(f"HTTP {resp.status_code}: {resp.text[:500]}")
+            return int(resp.json()["input_tokens"])
+
     async def stream(self, messages: list[ChatMessage], reasoning_effort: str | None = None
                      ) -> AsyncIterator[StreamEvent]:
         if not self.api_key:
@@ -101,7 +111,7 @@ class OpenAIResponsesProvider:
                                      headers=headers) as resp:
                 if resp.status_code >= 400:
                     detail = (await resp.aread()).decode("utf-8", "replace")[:2000]
-                    raise ProviderError(f"HTTP {resp.status_code}: {detail}")
+                    raise api_error(f"HTTP {resp.status_code}: {detail}")
                 yield StreamEvent("thinking")
                 async for data in _sse_data(resp):
                     t = data.get("type", "")
@@ -118,13 +128,14 @@ class OpenAIResponsesProvider:
                     elif t == "response.incomplete":
                         r = data.get("response") or {}
                         reason = (r.get("incomplete_details") or {}).get("reason", "unknown")
-                        raise ProviderError(f"回覆不完整（{reason}）")
+                        raise ProviderError(f"回覆不完整（{reason}）", parse_usage(r.get("usage")))
                     elif t == "response.failed":
                         r = data.get("response") or {}
                         err = r.get("error") or {}
-                        raise ProviderError(f"{err.get('code', 'failed')}: {err.get('message', '')}")
+                        raise api_error(f"{err.get('code', 'failed')}: {err.get('message', '')}",
+                                        parse_usage(r.get("usage")))
                     elif t == "error":
-                        raise ProviderError(f"{data.get('code', 'error')}: {data.get('message', '')}")
+                        raise api_error(f"{data.get('code', 'error')}: {data.get('message', '')}")
         raise ProviderError("串流在完成前中斷")
 
 

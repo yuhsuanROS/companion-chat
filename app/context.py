@@ -1,16 +1,16 @@
 """上下文組裝（F4）、時間戳（F3）、長度估算與截斷規劃（F5）。
 
 固定順序：
-  [1] 角色設定  [2] 核心記憶  [3] 摘要  [4] 歷史原文（使用者訊息帶時間戳）  [5] 檢索（v1，未實作）  [6] 本輪使用者訊息
+  [1] 角色設定  [2] 核心記憶  [3] 摘要  [4] 歷史原文（使用者訊息帶時間戳）  [5] 檢索  [6] 本輪使用者訊息
 每輪會變的東西都在最後，前面維持相同前綴以命中快取。
 """
 from __future__ import annotations
 
 import base64
-import hashlib
 import json
 import mimetypes
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -22,7 +22,14 @@ from .tokens import estimate_message, estimate_text
 
 MEMORY_HEADER = "## 核心記憶\n以下是關於使用者、以及你們之間一定要記得的事情：\n\n"
 SUMMARY_HEADER = ("## 較早對話的摘要\n以下是這段對話中較早部分的摘要，"
-                  "原文已不在上下文中。依時間先後排列：\n\n")
+                  "原文已不在上下文中。依時間先後排列，前後不一致時以較新的為準：\n\n")
+
+# 摘要裡的來源標記，例如 [#12] 或 [#12, #15]。資料庫保留以便查證，送給模型時拿掉，免得角色學著寫
+REFS = re.compile(r"\s*[\[［(（]\s*#\d+(?:\s*[,，、\-–～~]?\s*#?\d+)*\s*[\]］)）]")
+
+
+def strip_refs(text: str) -> str:
+    return REFS.sub("", text)
 
 
 class _FileCache:
@@ -64,8 +71,9 @@ def _load_memories(path: Path) -> str:
 @dataclass
 class FixedBlocks:
     messages: list[ChatMessage]
-    key: str          # 指紋：內容變了就要重新校正
     estimate: int     # 本地估算的 token 數
+    sizes: dict[str, int] = field(default_factory=dict)        # 各區塊的估算
+    summary_ids: list[int] = field(default_factory=list)
 
 
 class ContextBuilder:
@@ -97,16 +105,24 @@ class ContextBuilder:
             parts.append(f"### {p.stem}\n{text}" if len(files) > 1 else text)
         return "\n\n".join(parts)
 
-    def summary_text(self, thread_id: int) -> str:
-        parts = []
-        for s in self.db.summaries(thread_id):
-            a = self.local_time(s["from_time"]).strftime("%Y-%m-%d")
-            b = self.local_time(s["to_time"]).strftime("%Y-%m-%d")
-            span = a if a == b else f"{a} ～ {b}"
-            parts.append(f"### {span}\n{s['content'].strip()}")
-        return "\n\n".join(parts)
+    def render_summary(self, s: dict) -> str:
+        a = self.local_time(s["from_time"]).strftime("%Y-%m-%d")
+        b = self.local_time(s["to_time"]).strftime("%Y-%m-%d")
+        return f"### {a if a == b else f'{a} ～ {b}'}\n{strip_refs(s['content']).strip()}"
 
-    def fixed_blocks(self, thread_id: int) -> FixedBlocks:
+    def summary_block(self, thread_id: int, max_tokens: int | None = None) -> tuple[str, list[int]]:
+        """[3] 的文字與用到的摘要。壓縮一直失敗、長度超過 max_tokens 時，先不放最舊的幾段（資料仍保留）。"""
+        parts, ids, used = [], [], 0
+        for s in reversed(self.db.summaries(thread_id)):
+            text = self.render_summary(s)
+            used += estimate_text(text)
+            if max_tokens is not None and parts and used > max_tokens:
+                break
+            parts.append(text)
+            ids.append(s["id"])
+        return "\n\n".join(reversed(parts)), ids[::-1]
+
+    def fixed_blocks(self, thread_id: int, summary_max: int | None = None) -> FixedBlocks:
         msgs: list[ChatMessage] = []
         persona = self.persona()
         if persona:
@@ -117,14 +133,13 @@ class ContextBuilder:
         if msgs:
             # 斷點 A：[1][2] 結尾。所有對話串共用、截斷後也還在，換串或截斷時仍可命中
             msgs[-1].cache_breakpoint = True
-        summ = self.summary_text(thread_id)
+        summ, summary_ids = self.summary_block(thread_id, summary_max)
         if summ:
             msgs.append(ChatMessage("developer", SUMMARY_HEADER + summ))
-        h = hashlib.sha256()
-        for m in msgs:
-            h.update(m.role.encode() + b"\0" + m.text.encode("utf-8") + b"\0")
-        est = sum(estimate_message(m.text) for m in msgs)
-        return FixedBlocks(msgs, h.hexdigest()[:16], est)
+        sizes = {"persona": estimate_message(persona) if persona else 0,
+                 "core_memory": estimate_message(MEMORY_HEADER + mem) if mem else 0,
+                 "summary": estimate_message(SUMMARY_HEADER + summ) if summ else 0}
+        return FixedBlocks(msgs, sum(sizes.values()), sizes, summary_ids)
 
     # ---- [4][6] ----
     def model_text(self, msg: dict) -> str:
@@ -133,10 +148,14 @@ class ContextBuilder:
             return f"{self.stamp(msg['created_at'])} {msg['content']}"
         return msg["content"]
 
-    def message_tokens(self, msg: dict) -> int:
-        if msg.get("tokens"):
-            return int(msg["tokens"])
+    def estimate_message(self, msg: dict) -> int:
         return estimate_message(self.model_text(msg), len(msg.get("images") or []))
+
+    def message_tokens(self, msg: dict, scale: float = 1.0) -> int:
+        """API 回報過的長度直接用；本地估算的乘上校正倍率。"""
+        if msg.get("tokens") and msg.get("tokens_src") == "usage":
+            return int(msg["tokens"])
+        return round((msg.get("tokens") or self.estimate_message(msg)) * scale)
 
     def load_image(self, name: str) -> ImagePart | None:
         path = self.cfg.images_dir / name
@@ -155,64 +174,66 @@ class ContextBuilder:
         return ChatMessage(msg["role"], self.model_text(msg), images)
 
     # ---- 長度 ----
-    def overhead(self, thread: dict, fixed: FixedBlocks) -> int:
-        """[1][2][3] 的 token 數：優先用上一次 usage 校正出的值。"""
-        if thread.get("overhead_tokens") is None:
-            return fixed.estimate
-        if thread.get("overhead_key") == fixed.key:
-            return int(thread["overhead_tokens"])
-        # 內容改了（例如摘要新增、人設修改）：用估算差值平移
-        return int(thread["overhead_tokens"]) + fixed.estimate - int(thread.get("overhead_est") or 0)
+    @staticmethod
+    def scale(thread: dict) -> float:
+        """本地估算要乘的倍率，由上一次 usage 校正。截斷、改人設或換模型後仍然適用。"""
+        return float(thread.get("token_scale") or 1.0)
 
-    def plan_cut(self, overhead: int, history: list[dict], extra: int = 0) -> int | None:
-        """整包超過上限時，回傳要截斷到哪一則（含）的 message id；不需截斷回傳 None。
+    def calibrate(self, actual_input: int, history: list[dict], other_estimate: int) -> float:
+        """actual_input：API 回報的整包輸入；other_estimate：歷史以外的本地估算（未校正）。"""
+        known = sum(self.message_tokens(m) for m in history if m.get("tokens_src") == "usage")
+        guessed = other_estimate + sum(self.message_tokens(m) for m in history if m.get("tokens_src") != "usage")
+        return min(3.0, max(0.5, (actual_input - known) / max(guessed, 1)))
+
+    def plan_cut(self, overhead: int, history: list[dict], sizes: list[int], limit: int, target: int,
+                 extra: int = 0) -> int | None:
+        """整包超過 limit 時，回傳要截斷到哪一則（含）的 message id；不需截斷回傳 None。
 
         history 的最後一則是本輪使用者訊息，一定保留。截斷點選在「下一則是使用者訊息」的位置，
         讓保留下來的歷史從使用者開頭。
         """
-        c = self.cfg.context
-        sizes = [self.message_tokens(m) for m in history]
-        total = overhead + extra + sum(sizes)   # extra：預留給 [5] 檢索片段
-        if total <= c.upper_tokens:
+        fixed = overhead + extra                # extra：預留給 [5] 檢索片段
+        remaining = fixed + sum(sizes)
+        if remaining <= limit:
             return None
-        reserve = min(8000, c.lower_tokens // 20)  # 預留給新摘要的空間
-        target = c.lower_tokens - reserve
-        remaining = total
+        # 預留給新摘要的空間。固定區塊很大時，至少留一半的剩餘空間給原文，免得每輪都在截斷
+        target = max(target - min(8000, target // 20), fixed + max(limit - fixed, 0) // 2)
         cut_idx = None
         for i in range(len(history) - 1):
             remaining -= sizes[i]
-            nxt = history[i + 1]
-            if nxt["role"] == "user":
+            if history[i + 1]["role"] == "user":
                 cut_idx = i
                 if remaining <= target:
                     break
-        if cut_idx is None:
-            return None
-        return history[cut_idx]["id"]
+        return None if cut_idx is None else history[cut_idx]["id"]
 
 
 def transcript(builder: ContextBuilder, msgs: list[dict]) -> str:
-    """摘要用的逐字稿：兩邊都標時間，方便摘要保留日期。"""
+    """摘要用的逐字稿：兩邊都標時間，方便摘要保留日期；行首的 #編號 讓摘要可以標出處。"""
     lines = []
     for m in msgs:
         who = "使用者" if m["role"] == "user" else builder.cfg.character_name
         t = builder.local_time(m["created_at"]).strftime("%Y-%m-%d %H:%M")
         extra = f"（附圖 {len(m['images'])} 張）" if m.get("images") else ""
-        lines.append(f"[{t}] {who}：{m['content']}{extra}")
+        lines.append(f"#{m['id']} [{t}] {who}：{m['content']}{extra}")
     return "\n\n".join(lines)
 
 
 def split_chunks(builder: ContextBuilder, msgs: list[dict], max_tokens: int) -> list[list[dict]]:
-    chunks: list[list[dict]] = []
-    cur: list[dict] = []
-    size = 0
+    """切成每塊不超過 max_tokens，切點落在使用者訊息之前。單一輪就超過時自成一塊。"""
+    turns: list[list[dict]] = []
     for m in msgs:
-        t = estimate_text(m["content"]) + 20
-        if cur and size + t > max_tokens:
-            chunks.append(cur)
-            cur, size = [], 0
-        cur.append(m)
-        size += t
-    if cur:
-        chunks.append(cur)
+        if not turns or m["role"] == "user":
+            turns.append([])
+        turns[-1].append(m)
+    chunks: list[list[dict]] = []
+    size = 0
+    for turn in turns:
+        t = sum(estimate_text(m["content"]) + 30 for m in turn)
+        if chunks and size + t <= max_tokens:
+            chunks[-1].extend(turn)
+            size += t
+        else:
+            chunks.append(list(turn))
+            size = t
     return chunks

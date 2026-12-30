@@ -43,17 +43,26 @@ cache_breakpoint = { mode = 'explicit', ttl = '12h' }
 [model.extra_body]
 prompt_cache_options = { mode = 'explicit', ttl = '12h' }
 
+# 摘要要用不同的模型時才打開，只寫和 [model] 不同的欄位。
+# 換到別的服務（provider 或 base_url 不同）時，要在這裡另外填 api_key
+# [summary_model]
+# name = 'gpt-6.1-sol'
+
 [context]
-# 整包輸入的上限 / 下限（tokens）。超過上限時一次砍回下限
+# 整包輸入超過 upper 就把較舊的原文換成摘要，一次砍回 lower（tokens）
 upper_tokens = 240000
 lower_tokens = 120000
+# 離模型上限留多少比例，吸收本地估算的誤差
+safety_margin = 0.05
+# 硬上限也壓在模型的長上下文加價門檻以下（gpt-6-sol 是 272K，超過時整個請求加價）
+avoid_surcharge = true
 # 一次交給模型摘要的最大原文長度；被砍的那塊更大時會分段摘要
 summary_chunk_tokens = 60000
-# 摘要區 [3] 的總長度上限。摘要累積超過時，把較舊的幾段合併重寫成一段（也只在截斷時發生）
+# 摘要區 [3] 的總長度上限。超過時把較舊的幾段壓縮成一段（只在截斷時發生，舊版本會保留）
 summary_budget_tokens = 30000
 # 摘要請求的推理強度（摘要不需要 high，省錢）
 summary_reasoning_effort = 'medium'
-# 使用者訊息前的時間戳格式（台北時間）
+# 使用者訊息前的時間戳格式（當地時間）
 timestamp_format = '[%Y-%m-%d %H:%M]'
 timezone = 'Asia/Taipei'
 
@@ -70,9 +79,9 @@ min_similarity = 0.35  # 相似度低於這個就不放。用 `python -m app.too
 max_chunk_tokens = 1000
 max_tokens = 7000      # [5] 總長度上限
 
-[pricing]
-# 每百萬 tokens 的美元單價。第一次呼叫後用帳單核對（待決事項）
-input = 2.0
-cached_read = 0.2
-cache_write = 5.0   # 12 小時快取的寫入價
-output = 10.0
+# 模型的限制與單價寫在 app/models.toml。沒列出的模型（例如本地模型）在這裡補上；
+# 已列出的模型只要寫想改的欄位。單價是每百萬 tokens 的美元，請用帳單核對。
+# [models.'my-local-model']
+# context_window = 32768        # 記得把 [model] 的 max_output_tokens 調到放得下的大小，例如 4096
+# input = 0.0
+# output = 0.0

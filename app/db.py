@@ -1,9 +1,16 @@
-"""SQLite 存取層。每則訊息寫入後立刻 commit（F2）。"""
+"""SQLite 存取層。每則訊息寫入後立刻 commit（F2）。
+
+原始訊息只新增：資料庫的 trigger 會擋下刪除訊息、或改動訊息內容的操作。
+摘要也只新增：被取代的摘要改成 status='superseded'，不刪除。
+"""
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import threading
+import zlib
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -17,10 +24,12 @@ CREATE TABLE IF NOT EXISTS threads (
     source          TEXT,            -- 'chatgpt' 表示匯入
     source_id       TEXT UNIQUE,     -- ChatGPT conversation id，避免重複匯入
     cut_message_id  INTEGER NOT NULL DEFAULT 0,  -- id <= 這個值的訊息已被截斷，不再送進模型
-    overhead_tokens INTEGER,         -- 上一次請求校正出的「人設+記憶+摘要+誤差」token 數
-    overhead_key    TEXT,            -- 校正時人設/記憶/摘要的指紋
-    overhead_est    INTEGER,         -- 校正時那三塊的本地估算值（換內容時用來平移）
-    indexed_upto_id INTEGER NOT NULL DEFAULT 0   -- 已截斷的訊息中，建好檢索索引到哪一則
+    token_scale     REAL,            -- 本地 token 估算的校正倍率（由 API 的 usage 算出）
+    indexed_upto_id INTEGER NOT NULL DEFAULT 0,  -- 已截斷的訊息中，建好檢索索引到哪一則
+    omit_message_id INTEGER NOT NULL DEFAULT 0,  -- 摘要還沒寫成、暫時不送的訊息到哪一則（之後會補摘要）
+    summary_error     TEXT,                      -- 最近一次摘要失敗的原因；成功後清空
+    summary_fails     INTEGER NOT NULL DEFAULT 0,
+    summary_failed_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -45,7 +54,15 @@ CREATE TABLE IF NOT EXISTS summaries (
     from_time     TEXT NOT NULL,
     to_time       TEXT NOT NULL,
     content       TEXT NOT NULL,
-    created_at    TEXT NOT NULL
+    created_at    TEXT NOT NULL,
+    level         INTEGER NOT NULL DEFAULT 1,       -- 1 = 直接來自原文；2 以上 = 由較低層壓縮
+    status        TEXT NOT NULL DEFAULT 'active',   -- active / superseded
+    superseded_by INTEGER,                          -- 被哪一段摘要取代
+    source_ids    TEXT NOT NULL DEFAULT '[]',       -- 壓縮自哪些摘要（level 2 以上）
+    kind          TEXT NOT NULL DEFAULT 'auto',     -- auto / manual（使用者修正過）
+    model         TEXT,                             -- 寫摘要的模型；NULL = 舊版留下的
+    prompt_version TEXT,
+    note          TEXT                              -- 檢查時發現的問題
 );
 CREATE INDEX IF NOT EXISTS idx_summaries_thread ON summaries(thread_id, id);
 
@@ -80,9 +97,53 @@ CREATE TABLE IF NOT EXISTS usage (
     output_tokens      INTEGER NOT NULL DEFAULT 0,
     reasoning_tokens   INTEGER NOT NULL DEFAULT 0,
     cost_usd           REAL NOT NULL DEFAULT 0,
-    raw                TEXT
+    raw                TEXT,
+    status             TEXT NOT NULL DEFAULT 'ok'   -- ok / failed（請求失敗，但 API 有回報用量）
 );
+
+CREATE TABLE IF NOT EXISTS requests (          -- 每次聊天請求實際送出的內容
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    thread_id   INTEGER NOT NULL,
+    message_id  INTEGER NOT NULL,
+    created_at  TEXT NOT NULL,
+    model       TEXT NOT NULL,
+    status      TEXT NOT NULL,                 -- pending / ok / failed
+    error       TEXT,
+    estimate    INTEGER NOT NULL,              -- 送出前估計的輸入 token 數
+    blocks      TEXT NOT NULL,                 -- JSON：各區塊的估計 token 數
+    limits      TEXT NOT NULL,                 -- JSON：當時的預算
+    layout      TEXT NOT NULL,                 -- JSON：依序排列的 blob 或訊息編號
+    summary_ids TEXT NOT NULL DEFAULT '[]',
+    chunk_ids   TEXT NOT NULL DEFAULT '[]',
+    omitted     TEXT,                          -- JSON：暫時沒送的訊息範圍
+    digest      TEXT NOT NULL,                 -- 整包內容的雜湊，用來確認重建結果與當時一致
+    usage_id    INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_requests_thread ON requests(thread_id, id);
+
+CREATE TABLE IF NOT EXISTS blobs (             -- 人設、記憶、摘要、檢索片段的內容；相同內容只存一份
+    hash  TEXT PRIMARY KEY,
+    data  BLOB NOT NULL                        -- zlib 壓縮的 UTF-8
+);
+
+CREATE TRIGGER IF NOT EXISTS messages_no_delete BEFORE DELETE ON messages
+BEGIN SELECT RAISE(ABORT, '原始訊息不可刪除'); END;
+CREATE TRIGGER IF NOT EXISTS messages_no_rewrite
+BEFORE UPDATE OF id, thread_id, role, content, images, created_at ON messages
+BEGIN SELECT RAISE(ABORT, '原始訊息不可修改'); END;
 """
+
+SCHEMA_VERSION = 2
+
+# 舊資料庫要補的欄位（只加欄位，不動既有資料）
+NEW_COLUMNS = {
+    "threads": ["token_scale REAL", "indexed_upto_id INTEGER NOT NULL DEFAULT 0", "omit_message_id INTEGER NOT NULL DEFAULT 0",
+                "summary_error TEXT", "summary_fails INTEGER NOT NULL DEFAULT 0", "summary_failed_at TEXT"],
+    "summaries": ["level INTEGER NOT NULL DEFAULT 1", "status TEXT NOT NULL DEFAULT 'active'",
+                  "superseded_by INTEGER", "source_ids TEXT NOT NULL DEFAULT '[]'",
+                  "kind TEXT NOT NULL DEFAULT 'auto'", "model TEXT", "prompt_version TEXT", "note TEXT"],
+    "usage": ["status TEXT NOT NULL DEFAULT 'ok'"],
+}
 
 
 def now_utc() -> str:
@@ -98,16 +159,68 @@ class DB:
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA synchronous=FULL")
         self.conn.execute("PRAGMA foreign_keys=ON")
-        self.conn.executescript(SCHEMA)
-        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(threads)")}
-        if "indexed_upto_id" not in cols:  # 從第一版資料庫升級
-            self.conn.execute("ALTER TABLE threads ADD COLUMN indexed_upto_id INTEGER NOT NULL DEFAULT 0")
+        self._migrate()
         # 程式上次中斷時還在等回覆的訊息，改成 failed 讓使用者可以重送
         self.conn.execute(
             "UPDATE messages SET status='failed', error='伺服器重啟，回覆中斷' WHERE status='pending'")
+        self.conn.execute("UPDATE requests SET status='failed', error='伺服器重啟，回覆中斷' WHERE status='pending'")
+
+    def _migrate(self):
+        version = self.conn.execute("PRAGMA user_version").fetchone()[0]
+        tables = {r[0] for r in self.conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        upgrade = version < SCHEMA_VERSION and "messages" in tables
+        if upgrade:   # 改動舊資料庫之前，先留一份完整備份
+            target = self.path.with_name(f"{self.path.name}.before-v{SCHEMA_VERSION}")
+            if not target.exists():
+                tmp = target.with_name(target.name + ".tmp")
+                dst = sqlite3.connect(str(tmp))
+                self.conn.backup(dst)
+                dst.close()
+                tmp.replace(target)
+        self.conn.executescript(SCHEMA)
+        for table, cols in NEW_COLUMNS.items():
+            have = {r[1] for r in self.conn.execute(f"PRAGMA table_info({table})")}
+            for col in cols:
+                if col.split()[0] not in have:
+                    self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col}")
+        if upgrade:
+            with self.tx():
+                self._retire_duplicate_summaries()
+                self.conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+        else:
+            self.conn.execute(f"PRAGMA user_version={max(version, SCHEMA_VERSION)}")
+
+    def _retire_duplicate_summaries(self):
+        """舊版在中斷後重送會留下範圍重複的摘要。保留涵蓋較廣（相同時較新）的那一段，其餘標為已取代。"""
+        # 摘要寫好了、截斷點卻沒移動：那段原文還會照常送出，摘要就不該同時出現
+        self.conn.execute("""UPDATE summaries SET status='superseded', note='升級時發現原文尚未截斷'
+            WHERE from_msg_id > (SELECT cut_message_id FROM threads t WHERE t.id=summaries.thread_id)""")
+        for t in self.conn.execute("SELECT DISTINCT thread_id FROM summaries WHERE status='active'").fetchall():
+            kept: list[sqlite3.Row] = []
+            for r in self.conn.execute("SELECT * FROM summaries WHERE thread_id=? AND status='active' "
+                                       "ORDER BY to_msg_id - from_msg_id DESC, id DESC", (t[0],)).fetchall():
+                cover = next((k for k in kept if k["from_msg_id"] <= r["from_msg_id"]
+                              and r["to_msg_id"] <= k["to_msg_id"]), None)
+                if cover is None:
+                    kept.append(r)
+                else:
+                    self.conn.execute("UPDATE summaries SET status='superseded', superseded_by=?, "
+                                      "note='升級時發現範圍重複' WHERE id=?", (cover["id"], r["id"]))
 
     def close(self):
         self.conn.close()
+
+    @contextmanager
+    def tx(self):
+        """一起成功或一起取消。"""
+        with self._lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+                self.conn.execute("COMMIT")
+            except BaseException:
+                self.conn.execute("ROLLBACK")
+                raise
 
     # ---- 共用 ----
     def q(self, sql: str, args: tuple | list = ()) -> list[sqlite3.Row]:
@@ -146,12 +259,19 @@ class DB:
     def touch_thread(self, thread_id: int):
         self.x("UPDATE threads SET updated_at=? WHERE id=?", (now_utc(), thread_id))
 
-    def set_cut(self, thread_id: int, cut_message_id: int):
-        self.x("UPDATE threads SET cut_message_id=? WHERE id=?", (cut_message_id, thread_id))
+    def set_omit(self, thread_id: int, message_id: int):
+        self.x("UPDATE threads SET omit_message_id=? WHERE id=?", (message_id, thread_id))
 
-    def set_overhead(self, thread_id: int, tokens: int, key: str, est: int):
-        self.x("UPDATE threads SET overhead_tokens=?, overhead_key=?, overhead_est=? WHERE id=?",
-               (tokens, key, est, thread_id))
+    def set_summary_failure(self, thread_id: int, error: str | None):
+        if error is None:
+            self.x("UPDATE threads SET summary_error=NULL, summary_fails=0, summary_failed_at=NULL WHERE id=?",
+                   (thread_id,))
+        else:
+            self.x("UPDATE threads SET summary_error=?, summary_fails=summary_fails+1, summary_failed_at=? "
+                   "WHERE id=?", (error[:500], now_utc(), thread_id))
+
+    def set_token_scale(self, thread_id: int, scale: float):
+        self.x("UPDATE threads SET token_scale=? WHERE id=?", (scale, thread_id))
 
     # ---- messages ----
     def add_message(self, thread_id: int, role: str, content: str, images: list[str] | None = None,
@@ -196,33 +316,78 @@ class DB:
     def all_messages(self, thread_id: int) -> list[dict]:
         return [_msg(r) for r in self.q("SELECT * FROM messages WHERE thread_id=? ORDER BY id", (thread_id,))]
 
+    def messages_between(self, thread_id: int, from_id: int, to_id: int) -> list[dict]:
+        return [_msg(r) for r in self.q("SELECT * FROM messages WHERE thread_id=? AND id BETWEEN ? AND ? ORDER BY id",
+                                        (thread_id, from_id, to_id))]
+
     # ---- summaries ----
-    def add_summary(self, thread_id: int, from_id: int, to_id: int, from_time: str, to_time: str,
-                    content: str) -> int:
-        return self.x("INSERT INTO summaries(thread_id, from_msg_id, to_msg_id, from_time, to_time, content, created_at) "
-                      "VALUES (?,?,?,?,?,?,?)", (thread_id, from_id, to_id, from_time, to_time, content, now_utc()))
+    def summaries(self, thread_id: int, include_superseded: bool = False) -> list[dict]:
+        where = "" if include_superseded else " AND status='active'"
+        rows = self.q(f"SELECT * FROM summaries WHERE thread_id=?{where} ORDER BY from_msg_id, id", (thread_id,))
+        return [_summary(r) for r in rows]
 
-    def replace_summaries(self, thread_id: int, ids: list[int], from_id: int, to_id: int,
-                          from_time: str, to_time: str, content: str):
-        """把幾段舊摘要換成一段合併後的摘要（同一個交易內完成）。"""
-        with self._lock:
-            self.conn.execute("BEGIN")
-            try:
-                qs = ",".join("?" for _ in ids)
-                self.conn.execute(f"DELETE FROM summaries WHERE thread_id=? AND id IN ({qs})", (thread_id, *ids))
-                self.conn.execute(
-                    "INSERT INTO summaries(thread_id, from_msg_id, to_msg_id, from_time, to_time, content, created_at) "
-                    "VALUES (?,?,?,?,?,?,?)", (thread_id, from_id, to_id, from_time, to_time, content, now_utc()))
-                # 讓合併後的摘要排在最前面：id 取被刪除者中最小的
-                new_id = self.conn.execute("SELECT last_insert_rowid()").fetchone()[0]
-                self.conn.execute("UPDATE summaries SET id=? WHERE id=?", (min(ids), new_id))
-                self.conn.execute("COMMIT")
-            except Exception:
-                self.conn.execute("ROLLBACK")
-                raise
+    def get_summary(self, summary_id: int) -> dict | None:
+        r = self.one("SELECT * FROM summaries WHERE id=?", (summary_id,))
+        return _summary(r) if r else None
 
-    def summaries(self, thread_id: int) -> list[dict]:
-        return [dict(r) for r in self.q("SELECT * FROM summaries WHERE thread_id=? ORDER BY id", (thread_id,))]
+    def _insert_summary(self, row: dict[str, Any]) -> int:
+        row = {**row, "created_at": now_utc(), "source_ids": json.dumps(row.get("source_ids") or [])}
+        return self.conn.execute(f"INSERT INTO summaries({', '.join(row)}) VALUES ({', '.join('?' * len(row))})",
+                                 tuple(row.values())).lastrowid
+
+    def commit_summary(self, row: dict[str, Any], expected_cut: int):
+        """寫入新摘要並把截斷點移到它的結尾，在同一個交易內完成。
+
+        expected_cut 是開始摘要時的截斷點；期間若被別的程序移動過，就整個取消，避免重複或漏掉。
+        """
+        with self.tx():
+            cur = self.conn.execute("UPDATE threads SET cut_message_id=? WHERE id=? AND cut_message_id=?",
+                                    (row["to_msg_id"], row["thread_id"], expected_cut))
+            if cur.rowcount != 1:
+                raise RuntimeError("摘要期間截斷點已被其他程序更新，這次的結果不採用")
+            self._insert_summary(row)
+
+    def supersede_summaries(self, old_ids: list[int], new_rows: list[dict[str, Any]]) -> list[int]:
+        """用新摘要取代舊摘要。舊的保留在資料庫，只改狀態。"""
+        with self.tx():
+            new_ids = [self._insert_summary(r) for r in new_rows]
+            for old in old_ids:
+                cur = self.conn.execute("UPDATE summaries SET status='superseded', superseded_by=? "
+                                        "WHERE id=? AND status='active'", (new_ids[0], old))
+                if cur.rowcount != 1:
+                    raise RuntimeError(f"摘要 {old} 已經被取代")
+            return new_ids
+
+    # ---- 實際送出的內容 ----
+    def put_blob(self, text: str) -> str:
+        h = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        self.x("INSERT OR IGNORE INTO blobs(hash, data) VALUES (?,?)", (h, zlib.compress(text.encode("utf-8"))))
+        return h
+
+    def get_blob(self, h: str) -> str:
+        r = self.one("SELECT data FROM blobs WHERE hash=?", (h,))
+        return zlib.decompress(r["data"]).decode("utf-8") if r else ""
+
+    def add_request(self, **r: Any) -> int:
+        for k in ("blocks", "limits", "layout", "summary_ids", "chunk_ids", "omitted"):
+            if r.get(k) is not None:
+                r[k] = json.dumps(r[k], ensure_ascii=False)
+        return self.x(f"INSERT INTO requests({', '.join(r)}) VALUES ({', '.join('?' * len(r))})", tuple(r.values()))
+
+    def finish_request(self, request_id: int, status: str, error: str | None = None, usage_id: int | None = None):
+        self.x("UPDATE requests SET status=?, error=?, usage_id=? WHERE id=?", (status, error, usage_id, request_id))
+
+    def get_request(self, request_id: int) -> dict | None:
+        r = self.one("""SELECT r.*, u.input_tokens, u.cached_tokens, u.cache_write_tokens, u.output_tokens,
+                        u.reasoning_tokens, u.cost_usd FROM requests r LEFT JOIN usage u ON u.id=r.usage_id
+                        WHERE r.id=?""", (request_id,))
+        return _request(r) if r else None
+
+    def list_requests(self, thread_id: int, limit: int) -> list[dict]:
+        rows = self.q("""SELECT r.*, u.input_tokens, u.cached_tokens, u.cache_write_tokens, u.output_tokens,
+                         u.reasoning_tokens, u.cost_usd FROM requests r LEFT JOIN usage u ON u.id=r.usage_id
+                         WHERE r.thread_id=? ORDER BY r.id DESC LIMIT ?""", (thread_id, limit))
+        return [_request(r) for r in rows]
 
     # ---- usage ----
     def add_usage(self, **u: Any) -> int:
@@ -234,4 +399,17 @@ class DB:
 def _msg(r: sqlite3.Row) -> dict:
     d = dict(r)
     d["images"] = json.loads(d.get("images") or "[]")
+    return d
+
+
+def _summary(r: sqlite3.Row) -> dict:
+    d = dict(r)
+    d["source_ids"] = json.loads(d.get("source_ids") or "[]")
+    return d
+
+
+def _request(r: sqlite3.Row) -> dict:
+    d = dict(r)
+    for k in ("blocks", "limits", "layout", "summary_ids", "chunk_ids", "omitted"):
+        d[k] = json.loads(d[k]) if d.get(k) else None
     return d

@@ -159,7 +159,7 @@ function addRetry(el, m) {
   if (!isLast) btn.hidden = true;
 }
 // 角色的回覆：只轉換 **粗體**，其餘照原文顯示（先跳脫 HTML，避免內容被當成標籤）
-function esc(t) { return t.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
+function esc(t) { return String(t).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
 function setRich(el, text) {
   el.innerHTML = esc(text).replace(/\*\*([^*\n][^*]*?)\*\*/g, "<strong>$1</strong>");
 }
@@ -323,7 +323,9 @@ async function openUsage() {
   $("#usage").hidden = false;
   const body = $("#usage-body");
   body.textContent = "載入中…";
-  const [u, info] = await Promise.all([api("/api/usage"), state.threadId ? api(`/api/threads/${state.threadId}`) : null]);
+  const tid = state.threadId;
+  const [u, info, reqs] = await Promise.all([api("/api/usage"),
+    tid ? api(`/api/threads/${tid}`) : null, tid ? api(`/api/threads/${tid}/requests?limit=20`) : []]);
   const t = u.total;
   const month = u.months[0];
   const hit = t.input ? Math.round((t.cached / t.input) * 100) : 0;
@@ -336,6 +338,11 @@ async function openUsage() {
     const pct = Math.min(100, Math.round((info.context_estimate / info.upper_tokens) * 100));
     html += `<h4>這條對話串的上下文</h4><div class="ctxbar"><div style="width:${pct}%"></div></div>
       <div class="small">約 ${k(info.context_estimate)} / 上限 ${k(info.upper_tokens)}（超過時一次砍回 ${k(info.lower_tokens)}）· 摘要 ${info.summaries.length} 段</div>`;
+    if (info.summary_error) html += `<div class="small warn">最近一次摘要失敗：${esc(info.summary_error)}。原文都還在，之後會自動重試。</div>`;
+    if (info.summaries.length) html += `<details><summary>查看摘要</summary>` + info.summaries.map((s) =>
+      `<h5>${fmtDate(s.from_time)} ～ ${fmtDate(s.to_time)}（編號 ${s.id}${s.kind === "manual" ? "，手動修正" : ""}）</h5><pre>${esc(s.content)}</pre>`).join("") + `</details>`;
+    if (reqs.length) html += `<h4>每輪實際送出的內容（點一列查看）</h4><table><tr><th>時間</th><th>估計</th><th>實際</th><th>快取讀</th><th>輸出</th><th>費用</th></tr>` +
+      reqs.map((r) => `<tr class="link" data-req="${r.id}"><td>${fmtDate(r.created_at, true)}${r.status === "failed" ? " ✕" : ""}</td><td>${k(r.estimate)}</td><td>${r.input_tokens == null ? "-" : k(r.input_tokens)}</td><td>${k(r.cached_tokens)}</td><td>${k(r.output_tokens)}</td><td>${usd(r.cost_usd)}</td></tr>`).join("") + `</table>`;
   }
   html += `<h4>累計 token</h4><table><tr><th></th><th>輸入</th><th>快取讀</th><th>快取寫</th><th>輸出</th><th>費用</th></tr>
     <tr><td>聊天</td><td>${k(u.chat.input)}</td><td>${k(u.chat.cached)}</td><td>${k(u.chat.cache_write)}</td><td>${k(u.chat.output)}</td><td>${usd(u.chat.cost)}</td></tr>
@@ -344,8 +351,32 @@ async function openUsage() {
     u.days.map((d) => `<tr><td>${d.day.slice(5)}</td><td>${d.n}</td><td>${k(d.input)}</td><td>${k(d.cached)}</td><td>${k(d.output)}</td><td>${usd(d.cost)}</td></tr>`).join("") + `</table>`;
   html += `<h4>最近的請求</h4><table><tr><th>時間</th><th>類型</th><th>輸入</th><th>快取讀</th><th>輸出</th><th>費用</th></tr>` +
     u.recent.map((r) => `<tr><td>${fmtDate(r.created_at, true)}</td><td>${r.kind === "chat" ? "聊天" : "摘要"}</td><td>${k(r.input_tokens)}</td><td>${k(r.cached_tokens)}</td><td>${k(r.output_tokens)}</td><td>${usd(r.cost)}</td></tr>`).join("") + `</table>`;
-  html += `<p class="small">費用依 config.toml 的單價估算，請以 OpenAI 帳單為準。</p>`;
+  html += `<p class="small">費用依模型規格表的單價估算，請以 OpenAI 帳單為準。</p>`;
   body.innerHTML = html;
+  body.querySelectorAll("[data-req]").forEach((el) => (el.onclick = () =>
+    openRequest(el.dataset.req).catch((e) => (body.textContent = e.message))));
+}
+
+const BLOCKS = { persona: "角色設定", core_memory: "核心記憶", summary: "摘要", note: "系統註記", recent: "近期原文",
+                 retrieval: "檢索片段", current: "本輪訊息" };
+async function openRequest(id) {
+  const body = $("#usage-body");
+  body.textContent = "載入中…";
+  const r = await api(`/api/requests/${id}`);
+  const groups = [];
+  for (const m of r.messages) {
+    if (!groups.length || groups[groups.length - 1].block !== m.block) groups.push({ block: m.block, items: [] });
+    groups[groups.length - 1].items.push(m);
+  }
+  let html = `<button class="pill" id="req-back">返回</button><h4>${fmtDate(r.created_at, true)} · ${esc(r.model)}</h4>
+    <div class="small">估計 ${k(r.estimate)} · 實際 ${r.input_tokens == null ? "未回報" : k(r.input_tokens)} · 輸入上限 ${k(r.limits.hard)} · 預留輸出 ${k(r.limits.output_reserve)}</div>`;
+  if (r.error) html += `<div class="small warn">${esc(r.error)}</div>`;
+  if (!r.verified) html += `<div class="small warn">設定或圖片後來有變動，以下內容和當時送出的不完全相同。</div>`;
+  if (r.omitted) html += `<div class="small warn">有 ${r.omitted.count} 則還沒摘要的訊息這次沒有送出（編號 ${r.omitted.from}～${r.omitted.to}）。</div>`;
+  html += groups.map((g) => `<details><summary>${BLOCKS[g.block] || g.block}${g.block in r.blocks ? `（約 ${k(r.blocks[g.block])}）` : ""}${g.items.length > 1 ? ` · ${g.items.length} 則` : ""}</summary>` +
+    g.items.map((m) => `<pre>${m.block === "recent" ? `【${m.role === "user" ? "使用者" : esc(state.name)}】` : ""}${esc(m.text)}${m.images.length ? `\n（附圖 ${m.images.length} 張）` : ""}</pre>`).join("") + `</details>`).join("");
+  body.innerHTML = html;
+  $("#req-back").onclick = () => openUsage().catch((e) => (body.textContent = e.message));
 }
 
 // ---------- 雜項 ----------

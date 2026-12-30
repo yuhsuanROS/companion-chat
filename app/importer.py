@@ -157,7 +157,7 @@ def import_conversation(db: DB, ctx: ContextBuilder, zf: zipfile.ZipFile, conv: 
             names = []  # 助理產生的圖片不放進歷史（v0 只支援使用者附圖）
         mid = db.add_message(tid, m["role"], m["content"], names, created_at=_iso(m["time"]))
         row = db.get_message(mid)
-        db.update_message(mid, tokens=ctx.message_tokens(row), tokens_src="estimate")
+        db.update_message(mid, tokens=ctx.estimate_message(row), tokens_src="estimate")
     last_time = msgs[-1]["time"] if msgs else None
     db.x("UPDATE threads SET updated_at=? WHERE id=?",
          (_iso(_ts(conv.get("update_time"), last_time)), tid))

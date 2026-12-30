@@ -3,6 +3,9 @@
   python -m app.tools export <輸出資料夾> [--thread N]   # 每條對話串各輸出一份 .md 和 .json
   python -m app.tools backup <備份資料夾>                 # SQLite 線上備份 + 複製圖片
   python -m app.tools compact <對話串編號>                # 把太長的對話串先截斷並摘要（會呼叫 API）
+  python -m app.tools summaries <對話串編號> [--all]      # 列出摘要；--all 連同已被取代的版本
+  python -m app.tools rebuild-summary <摘要編號>          # 從原文重寫一段摘要（會呼叫 API）
+  python -m app.tools edit-summary <摘要編號> <文字檔>    # 用檔案內容修正一段摘要
   python -m app.tools threads                            # 列出對話串
   python -m app.tools reindex                            # 重建檢索索引
   python -m app.tools search "查詢文字"                  # 試查檢索結果（調參數用）
@@ -69,7 +72,7 @@ def export(out_dir: Path, thread_id: int | None = None):
         base.with_suffix(".md").write_text("\n".join(lines), encoding="utf-8")
         data = {
             "thread": {"id": t["id"], "title": t["title"], "created_at": t["created_at"]},
-            "summaries": db.summaries(t["id"]),
+            "summaries": db.summaries(t["id"], include_superseded=True),
             "messages": [{"role": m["role"], "content": m["content"], "images": m["images"],
                           "created_at": m["created_at"],
                           "local_time": ctx.local_time(m["created_at"]).isoformat()} for m in msgs],
@@ -107,14 +110,14 @@ def make_service(db=None, provider=None, embedder=None):
     from .retrieval import make_retrieval
     cfg = load_config()
     db = db or DB(cfg.db_path)
-    return ChatService(cfg, db, provider or make_provider(cfg), make_retrieval(cfg, db, embedder))
+    summary_provider = make_provider(cfg.summary_model) if cfg.summary_model and provider is None else None
+    return ChatService(cfg, db, provider or make_provider(cfg.model), make_retrieval(cfg, db, embedder),
+                       summary_provider)
 
 
 async def compact(thread_id: int, svc=None):
     svc = svc or make_service()
     n = await svc.compact(thread_id)
-    if svc.retrieval is not None:
-        await asyncio.to_thread(svc.retrieval.index_history, thread_id)
     print(f"對話串 #{thread_id} 截斷 {n} 次")
 
 
@@ -127,6 +130,16 @@ def reindex(force: bool = True, svc=None):
     n = svc.retrieval.sync_sources(force=force)
     h = sum(svc.retrieval.index_history(t["id"]) for t in svc.db.list_threads())
     print(f"記憶/文件新增 {n} 段，舊對話新增 {h} 段；目前索引：{svc.retrieval.stats()}")
+
+
+def list_summaries(thread_id: int, include_all: bool, svc):
+    for s in svc.db.summaries(thread_id, include_superseded=include_all):
+        state = "" if s["status"] == "active" else f"（已被 {s['superseded_by'] or '-'} 取代）"
+        print(f"=== 摘要 {s['id']}{state}  訊息 {s['from_msg_id']}～{s['to_msg_id']}  "
+              f"第 {s['level']} 層  {s['model'] or '舊版'}{'  手動修正' if s['kind'] == 'manual' else ''}")
+        if s["note"]:
+            print(f"註記：{s['note']}")
+        print(s["content"] + "\n")
 
 
 def search(query: str, svc=None):
@@ -148,6 +161,14 @@ def main(argv=None):
     pb.add_argument("dest")
     pc = sub.add_parser("compact")
     pc.add_argument("thread", type=int)
+    pl = sub.add_parser("summaries")
+    pl.add_argument("thread", type=int)
+    pl.add_argument("--all", action="store_true")
+    pr = sub.add_parser("rebuild-summary")
+    pr.add_argument("summary", type=int)
+    pd = sub.add_parser("edit-summary")
+    pd.add_argument("summary", type=int)
+    pd.add_argument("file")
     sub.add_parser("threads")
     sub.add_parser("reindex")
     ps = sub.add_parser("search")
@@ -159,6 +180,14 @@ def main(argv=None):
         backup(Path(a.dest))
     elif a.cmd == "compact":
         asyncio.run(compact(a.thread))
+    elif a.cmd == "summaries":
+        list_summaries(a.thread, a.all, make_service())
+    elif a.cmd == "rebuild-summary":
+        ids = asyncio.run(make_service().rebuild_summary(a.summary))
+        print(f"已重寫，新的摘要編號：{ids}")
+    elif a.cmd == "edit-summary":
+        new = make_service().summarizer.edit(a.summary, Path(a.file).read_text(encoding="utf-8-sig"))
+        print(f"已修正，新的摘要編號：{new}")
     elif a.cmd == "reindex":
         reindex()
     elif a.cmd == "search":

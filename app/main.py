@@ -5,6 +5,7 @@ import asyncio
 import json
 import logging
 import secrets
+from dataclasses import asdict
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -19,6 +20,7 @@ from .db import DB
 from .embed import Embedder
 from .providers import Provider, make_provider
 from .retrieval import make_retrieval
+from .summary import SummaryError
 
 STATIC = Path(__file__).parent / "static"
 ALLOWED_IMAGE = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
@@ -33,6 +35,10 @@ class Rename(BaseModel):
     title: str
 
 
+class SummaryEdit(BaseModel):
+    content: str
+
+
 class SendBody(BaseModel):
     content: str = ""
     images: list[str] = []
@@ -43,7 +49,8 @@ def create_app(cfg: Config | None = None, provider: Provider | None = None,
     cfg = cfg or load_config()
     db = DB(cfg.db_path)
     retrieval = make_retrieval(cfg, db, embedder)
-    service = ChatService(cfg, db, provider or make_provider(cfg), retrieval)
+    summary_provider = make_provider(cfg.summary_model) if cfg.summary_model and provider is None else None
+    service = ChatService(cfg, db, provider or make_provider(cfg.model), retrieval, summary_provider)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -99,12 +106,7 @@ def create_app(cfg: Config | None = None, provider: Provider | None = None,
     @app.get("/api/threads/{tid}")
     def thread_info(tid: int):
         t = thread_or_404(tid)
-        fixed = service.ctx.fixed_blocks(tid)
-        hist = db.context_messages(tid, t["cut_message_id"])
-        est = service.ctx.overhead(t, fixed) + sum(service.ctx.message_tokens(m) for m in hist)
-        t.update(running=service.running(tid) is not None, summaries=db.summaries(tid),
-                 context_estimate=est, upper_tokens=cfg.context.upper_tokens,
-                 lower_tokens=cfg.context.lower_tokens)
+        t.update(running=service.running(tid) is not None, **service.context_info(tid))
         return t
 
     # ---- 訊息（F1）----
@@ -116,7 +118,7 @@ def create_app(cfg: Config | None = None, provider: Provider | None = None,
         has_more = len(rows) > limit
         rows = rows[-limit:]
         for m in rows:
-            m["in_context"] = m["id"] > t["cut_message_id"]
+            m["in_context"] = m["id"] > max(t["cut_message_id"], t["omit_message_id"])
             m["local_time"] = service.ctx.local_time(m["created_at"]).strftime("%Y-%m-%d %H:%M")
         return {"messages": rows, "has_more": has_more}
 
@@ -133,7 +135,7 @@ def create_app(cfg: Config | None = None, provider: Provider | None = None,
         # 先寫入再呼叫 API（F2）
         uid = db.add_message(tid, "user", body.content, body.images, status="pending")
         msg = db.get_message(uid)
-        msg["tokens"] = service.ctx.message_tokens(msg)
+        msg["tokens"] = service.ctx.estimate_message(msg)
         db.update_message(uid, tokens=msg["tokens"], tokens_src="estimate")
         db.touch_thread(tid)
         return sse(service.start(tid, uid))
@@ -165,8 +167,58 @@ def create_app(cfg: Config | None = None, provider: Provider | None = None,
         thread_or_404(tid)
         if service.running(tid):
             raise HTTPException(409, "回覆中，稍後再試")
-        n = await service.compact(tid)
+        try:
+            n = await service.compact(tid)
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(502, f"摘要失敗，原文沒有變動：{e}")
         return {"truncations": n, "thread": db.get_thread(tid)}
+
+    # ---- 摘要（F11）----
+    @app.get("/api/threads/{tid}/summaries")
+    def list_summaries(tid: int, all: bool = False):
+        """all=true 連同已被取代的舊版本。"""
+        thread_or_404(tid)
+        return db.summaries(tid, include_superseded=all)
+
+    def editable(sid: int) -> dict:
+        try:
+            s = service.summarizer.active(sid)
+        except SummaryError as e:
+            raise HTTPException(404, str(e))
+        if service.running(s["thread_id"]):
+            raise HTTPException(409, "回覆中，稍後再試")
+        return s
+
+    @app.put("/api/summaries/{sid}")
+    async def edit_summary(sid: int, body: SummaryEdit):
+        editable(sid)
+        try:
+            return db.get_summary(service.summarizer.edit(sid, body.content))
+        except SummaryError as e:
+            raise HTTPException(400, str(e))
+
+    @app.post("/api/summaries/{sid}/rebuild")
+    async def rebuild_summary(sid: int):
+        """從原文重寫（會呼叫摘要模型）。"""
+        editable(sid)
+        try:
+            ids = await service.rebuild_summary(sid)
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(502, f"重寫失敗，沿用原本的摘要：{e}")
+        return [db.get_summary(i) for i in ids]
+
+    # ---- 每輪實際送出的內容 ----
+    @app.get("/api/threads/{tid}/requests")
+    def list_requests(tid: int, limit: int = 30):
+        thread_or_404(tid)
+        return db.list_requests(tid, max(1, min(limit, 200)))
+
+    @app.get("/api/requests/{rid}")
+    def request_detail(rid: int):
+        r = service.request_detail(rid)
+        if not r:
+            raise HTTPException(404, "找不到這次請求")
+        return r
 
     # ---- 圖片（F13）----
     @app.post("/api/uploads")
@@ -201,7 +253,7 @@ def create_app(cfg: Config | None = None, provider: Provider | None = None,
                 "core_memory_files": [str(p) for p in cfg.core_memory_files],
                 "core_memory_chars": len(service.ctx.memories()),
                 "retrieval": retrieval.stats() if retrieval else None,
-                "upper_tokens": cfg.context.upper_tokens, "lower_tokens": cfg.context.lower_tokens}
+                "limits": asdict(service.limits)}
 
     # ---- 前端 ----
     @app.get("/")

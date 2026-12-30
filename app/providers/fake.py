@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from typing import AsyncIterator
 
 from ..tokens import estimate_message
@@ -28,7 +29,7 @@ class FakeProvider:
         if last.role == "user" and last.text.startswith("請合併"):
             reply = "（合併後的摘要）"
         elif last.role == "user" and last.text.startswith("請摘要"):
-            reply = f"（摘要：共 {sum(1 for ln in last.text.splitlines() if '：' in ln and ln.startswith('['))} 則）"
+            reply = f"（摘要：共 {len(re.findall(r'^#\d+ \[', last.text, re.M))} 則）"
         else:
             reply = f"收到：{last.text[-20:]}"
         for ch in reply:

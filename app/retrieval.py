@@ -165,14 +165,16 @@ class RetrievalIndex:
                 return 0
             msgs = self.db.q("SELECT * FROM messages WHERE thread_id=? AND id>? AND id<=? ORDER BY id",
                              (thread_id, start, cut))
-            row = self.db.one("SELECT MAX(turn_index) m FROM chunks WHERE kind='history' AND thread_id=?",
-                              (thread_id,))
-            turn = (row["m"] if row and row["m"] is not None else -1)
             turns: list[list] = []
             for m in msgs:
                 if not turns or (m["role"] == "user" and turns[-1][-1]["role"] == "assistant"):
                     turns.append([])
                 turns[-1].append(m)
+            # 上次建到一半中斷留下的段落，先清掉再重建（索引可以隨時從原文重算）
+            self.db.x("DELETE FROM chunks WHERE kind='history' AND thread_id=? AND msg_from_id>?", (thread_id, start))
+            row = self.db.one("SELECT MAX(turn_index) m FROM chunks WHERE kind='history' AND thread_id=?",
+                              (thread_id,))
+            turn = (row["m"] if row and row["m"] is not None else -1)
             texts, metas = [], []
             for group in turns:
                 turn += 1
@@ -183,7 +185,7 @@ class RetrievalIndex:
             if texts:
                 vecs = self.embedder.embed_documents(texts)
                 for text, (ti, a, b, when), vec in zip(texts, metas, vecs):
-                    self._insert(kind="history", key=f"h{thread_id}:{a}:{b}:{hash(text)}", thread_id=thread_id,
+                    self._insert(kind="history", key=f"h{thread_id}:{a}:{b}:{hashlib.sha1(text.encode()).hexdigest()[:16]}", thread_id=thread_id,
                                  turn_index=ti, msg_from_id=a, msg_to_id=b, time=when, text=text, vec=vec)
                 self._matrix = None
             self.db.x("UPDATE threads SET indexed_upto_id=? WHERE id=?", (cut, thread_id))
@@ -241,12 +243,18 @@ class RetrievalIndex:
                     break
             return mem + hist
 
-    def build_block(self, query: str, local_time) -> tuple[str, list[Hit]]:
-        """組出 [5] 的文字。local_time: ISO UTC → datetime（台北）。沒有命中就回傳空字串。"""
+    def build_block(self, query: str, local_time, max_tokens: int | None = None,
+                    already: str = "") -> tuple[str, list[Hit]]:
+        """組出 [5] 的文字與實際用到的片段。local_time: ISO UTC → datetime（當地時區）。沒有命中就回傳空字串。
+
+        already：上下文裡已經有的文字（人設、核心記憶）。內容完全重複的片段不再放一次。
+        """
         hits = self.search(query)
         if not hits:
             return "", []
-        budget = self.rc.max_tokens
+        budget = self.rc.max_tokens if max_tokens is None else max_tokens
+        used_hits: list[Hit] = []
+        seen_texts: set[str] = set()
         used = estimate_text(RETRIEVAL_HEADER)
         mem_lines, doc_parts, hist_parts = [], [], []
         seen_turns: set[tuple[int, int]] = set()
@@ -254,6 +262,10 @@ class RetrievalIndex:
             c = self.db.one("SELECT * FROM chunks WHERE id=?", (h.chunk_id,))
             if not c:
                 continue
+            if c["kind"] != "history":
+                if c["text"] in already or c["text"] in seen_texts:
+                    continue
+                seen_texts.add(c["text"])
             if c["kind"] == "memory":
                 piece = f"- {c['text']}"
             elif c["kind"] == "doc":
@@ -282,6 +294,7 @@ class RetrievalIndex:
             if used + t > budget:
                 continue
             used += t
+            used_hits.append(h)
             {"memory": mem_lines, "doc": doc_parts}.get(c["kind"], hist_parts).append(piece)
         parts = [RETRIEVAL_HEADER]
         if mem_lines:
@@ -291,8 +304,8 @@ class RetrievalIndex:
         if hist_parts:
             parts.append("### 過去的對話\n" + "\n\n".join(hist_parts))
         if len(parts) == 1:
-            return "", hits
-        return "\n\n".join(parts), hits
+            return "", []
+        return "\n\n".join(parts), used_hits
 
     def stats(self) -> dict:
         rows = self.db.q("SELECT kind, COUNT(*) n FROM chunks GROUP BY kind")

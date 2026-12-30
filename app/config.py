@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 BASE_DIR = Path(__file__).resolve().parent.parent
+MODELS_FILE = Path(__file__).resolve().parent / "models.toml"
 
 
 @dataclass
@@ -24,6 +25,32 @@ class ModelConfig:
     # explicit 快取斷點的內容（加在 [2] 結尾與 [4] 結尾）；空 dict = 不放斷點（implicit 模式）
     cache_breakpoint: dict[str, Any] = field(default_factory=lambda: {"mode": "explicit", "ttl": "12h"})
     extra_body: dict[str, Any] = field(default_factory=dict)
+    use_env_key: bool = True
+
+    @property
+    def resolved_api_key(self) -> str:
+        return self.api_key or (os.environ.get("OPENAI_API_KEY", "") if self.use_env_key else "")
+
+    @property
+    def ttl_12h(self) -> bool:
+        opts = self.extra_body.get("prompt_cache_options") or {}
+        return "12h" in (opts.get("ttl"), self.cache_breakpoint.get("ttl"))
+
+
+@dataclass
+class ModelSpec:
+    """模型的限制與單價。None = 不知道（不猜）。"""
+    context_window: int | None = None
+    max_input_tokens: int | None = None
+    max_output_tokens: int | None = None
+    surcharge_threshold: int | None = None
+    surcharge_input: float = 1.0
+    surcharge_output: float = 1.0
+    input: float = 0.0
+    cached_read: float = 0.0
+    cache_write: float = 0.0
+    cache_write_12h: float = 0.0
+    output: float = 0.0
 
 
 @dataclass
@@ -35,6 +62,8 @@ class ContextConfig:
     summary_reasoning_effort: str = "medium"
     timestamp_format: str = "[%Y-%m-%d %H:%M]"
     timezone: str = "Asia/Taipei"
+    safety_margin: float = 0.05        # 本地估算可能有誤差，離模型上限留的比例
+    avoid_surcharge: bool = True       # 硬上限也壓在模型的長上下文加價門檻以下
 
 
 @dataclass
@@ -54,14 +83,6 @@ class RetrievalConfig:
 
 
 @dataclass
-class Pricing:
-    input: float = 2.0
-    cached_read: float = 0.2
-    cache_write: float = 5.0
-    output: float = 10.0
-
-
-@dataclass
 class Config:
     data_dir: Path
     persona_file: Path
@@ -74,7 +95,11 @@ class Config:
     model: ModelConfig = field(default_factory=ModelConfig)
     context: ContextConfig = field(default_factory=ContextConfig)
     retrieval: RetrievalConfig = field(default_factory=RetrievalConfig)
-    pricing: Pricing = field(default_factory=Pricing)
+    summary_model: ModelConfig | None = None   # None = 摘要和聊天用同一個模型
+    models: dict[str, ModelSpec] = field(default_factory=dict)
+
+    def spec(self, name: str) -> ModelSpec:
+        return self.models.get(name) or ModelSpec()
 
     @property
     def db_path(self) -> Path:
@@ -84,14 +109,37 @@ class Config:
     def images_dir(self) -> Path:
         return self.data_dir / "images"
 
-    @property
-    def api_key(self) -> str:
-        return self.model.api_key or os.environ.get("OPENAI_API_KEY", "")
-
 
 def _resolve(base: Path, p: str) -> Path:
     path = Path(p)
     return path if path.is_absolute() else base / path
+
+
+def _pick(cls, raw: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in raw.items() if k in cls.__dataclass_fields__}
+
+
+def _load_specs(raw: dict[str, Any], chat_model: str) -> dict[str, ModelSpec]:
+    merged: dict[str, dict] = tomllib.loads(MODELS_FILE.read_text(encoding="utf-8")).get("models", {})
+    for name, spec in raw.get("models", {}).items():
+        merged[name] = {**merged.get(name, {}), **spec}
+    pricing = raw.get("pricing")
+    if pricing:   # 舊設定相容：[pricing] 是聊天模型的單價，當時的 cache_write 就是實際使用的寫入價
+        old = dict(pricing)
+        if "cache_write" in old:
+            old["cache_write_12h"] = old["cache_write"]
+        merged[chat_model] = {**merged.get(chat_model, {}), **old}
+    return {name: ModelSpec(**_pick(ModelSpec, spec)) for name, spec in merged.items()}
+
+
+def _load_summary_model(chat: dict[str, Any], own: dict[str, Any]) -> ModelConfig:
+    """只寫要改的欄位，其餘沿用 [model]。換到別的服務時，不沿用金鑰和該服務專屬的欄位。"""
+    base = dict(chat)
+    if any(k in own and own[k] != chat.get(k, getattr(ModelConfig, k)) for k in ("provider", "base_url")):
+        for k in ("api_key", "extra_body"):
+            base.pop(k, None)
+        base.update(cache_breakpoint={}, use_env_key=False)
+    return ModelConfig(**_pick(ModelConfig, {**base, **own}))
 
 
 def load_config(path: str | os.PathLike | None = None) -> Config:
@@ -116,13 +164,14 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
     cfg.host = server.get("host", cfg.host)
     cfg.port = int(server.get("port", cfg.port))
     m = dict(raw.get("model", {}))
-    cfg.model = ModelConfig(**{k: v for k, v in m.items() if k in ModelConfig.__dataclass_fields__})
-    cfg.context = ContextConfig(**{k: v for k, v in raw.get("context", {}).items()
-                                   if k in ContextConfig.__dataclass_fields__})
-    cfg.retrieval = RetrievalConfig(**{k: v for k, v in raw.get("retrieval", {}).items()
-                                       if k in RetrievalConfig.__dataclass_fields__})
-    cfg.pricing = Pricing(**{k: v for k, v in raw.get("pricing", {}).items()
-                             if k in Pricing.__dataclass_fields__})
+    cfg.model = ModelConfig(**_pick(ModelConfig, m))
+    if raw.get("summary_model"):
+        cfg.summary_model = _load_summary_model(m, raw["summary_model"])
+    cfg.context = ContextConfig(**_pick(ContextConfig, raw.get("context", {})))
+    cfg.retrieval = RetrievalConfig(**_pick(RetrievalConfig, raw.get("retrieval", {})))
+    cfg.models = _load_specs(raw, cfg.model.name)
+    if not 0 <= cfg.context.safety_margin < 0.5:
+        raise ValueError("context.safety_margin 必須在 0 到 0.5 之間")
     if cfg.context.lower_tokens >= cfg.context.upper_tokens:
         raise ValueError("context.lower_tokens 必須小於 upper_tokens")
     cfg.data_dir.mkdir(parents=True, exist_ok=True)

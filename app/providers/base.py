@@ -37,6 +37,7 @@ class StreamEvent:
 
 
 class Provider(Protocol):
+    """選用方法：async count_tokens(messages) -> int，回傳準確的輸入 token 數。沒有就用本地估算。"""
     model_name: str
 
     def stream(self, messages: list[ChatMessage], reasoning_effort: str | None = None
@@ -45,4 +46,23 @@ class Provider(Protocol):
 
 
 class ProviderError(Exception):
-    pass
+    """usage：請求雖然失敗，但 API 有回報用量（可能已計費）時帶上。"""
+
+    def __init__(self, message: str, usage: Usage | None = None):
+        super().__init__(message)
+        self.usage = usage
+
+
+class ContextLengthError(ProviderError):
+    """輸入超過模型的 context window。上層可以縮短後重試。"""
+
+
+_LENGTH_HINTS = ("context_length_exceeded", "maximum context length", "exceeds the context window",
+                 "exceed_context_size", "exceeds the available context size", "context length exceeded")
+
+
+def api_error(message: str, usage: Usage | None = None) -> ProviderError:
+    """依錯誤內容選類別；各家 API 的說法不同，這裡集中判斷。"""
+    low = message.lower()
+    cls = ContextLengthError if any(h in low for h in _LENGTH_HINTS) else ProviderError
+    return cls(message, usage)

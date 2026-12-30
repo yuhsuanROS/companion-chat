@@ -1,0 +1,34 @@
+# 模型規格表：context window、輸出上限、加價門檻、單價（每百萬 tokens，美元）。
+# 這裡只是預設值。換模型或改價時，在 config.toml 用同樣格式寫 [models."模型名稱"] 就會覆蓋，不用改程式。
+# 沒列出的欄位或模型 = 不知道，程式就只用 [context] 的門檻，不會猜。
+#
+# 來源（2026-12 查）：
+#   https://developers.openai.com/api/docs/models/gpt-6-sol.md
+#   https://developers.openai.com/api/docs/models/gpt-6.1-sol.md
+#   https://developers.openai.com/api/docs/guides/prompt-caching.md
+
+[models."gpt-6-sol"]
+context_window = 1050000
+max_input_tokens = 922000
+max_output_tokens = 128000
+surcharge_threshold = 272000   # 輸入超過這個數，整個請求加價
+surcharge_input = 2.0          # 加價倍率：輸入與快取
+surcharge_output = 1.5         # 加價倍率：輸出
+input = 2.0
+cached_read = 0.2
+cache_write = 2.5              # 30 分鐘快取
+cache_write_12h = 5.0          # 12 小時快取
+output = 10.0
+
+[models."gpt-6.1-sol"]
+context_window = 1050000
+max_input_tokens = 922000
+max_output_tokens = 128000
+surcharge_threshold = 272000
+surcharge_input = 2.0
+surcharge_output = 1.5
+input = 2.0
+cached_read = 0.1
+cache_write = 2.5
+cache_write_12h = 5.0
+output = 10.0
