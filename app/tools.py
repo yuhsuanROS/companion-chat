@@ -73,10 +73,13 @@ def export(out_dir: Path, thread_id: int | None = None):
         data = {
             "thread": {"id": t["id"], "title": t["title"], "created_at": t["created_at"]},
             "summaries": db.summaries(t["id"], include_superseded=True),
-            "messages": [{"role": m["role"], "content": m["content"], "images": m["images"],
+            "messages": [{"id": m["id"], "parent_id": m["parent_id"], "role": m["role"], "content": m["content"], "images": m["images"],
                           "created_at": m["created_at"],
                           "local_time": ctx.local_time(m["created_at"]).isoformat()} for m in msgs],
             "pairs": pairs(msgs),
+            # 編輯或重新生成前的其他版本；parent_id 是它接在哪一則後面
+            "other_versions": [{k: m[k] for k in ("id", "parent_id", "role", "content", "images", "created_at", "status")}
+                               for m in db.all_messages(t["id"], active=False)],
         }
         base.with_suffix(".json").write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"已匯出 {base.name}（{len(msgs)} 則）")

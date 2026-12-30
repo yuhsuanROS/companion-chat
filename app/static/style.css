@@ -35,7 +35,26 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 .bubble { max-width: 86%; padding: 9px 13px; border-radius: var(--radius); white-space: pre-wrap; word-break: break-word; }
 .user .bubble { background: var(--me); color: var(--me-ink); border-bottom-right-radius: 6px; }
 .assistant .bubble { background: var(--her); color: var(--her-ink); border: 1px solid var(--line); border-bottom-left-radius: 6px; }
-.meta { font-size: 11px; color: var(--muted); margin: 2px 6px 0; }
+.meta { font-size: 11px; color: var(--muted); margin: 2px 6px 0; display: flex; align-items: center; min-height: 28px; gap: 4px; }
+.user .meta { flex-direction: row-reverse; }
+.pager, .acts { display: inline-flex; align-items: center; font-variant-numeric: tabular-nums; }
+.act { width: 32px; height: 28px; display: grid; place-items: center; border-radius: 8px; color: var(--muted); }
+.act svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.act:active { background: var(--surface-2); }
+.act:disabled { opacity: .3; cursor: default; }
+.acts { opacity: 0; pointer-events: none; transition: opacity .12s; }
+.msg.tail .acts, .msg.show .acts, .msg:focus-within .acts { opacity: 1; pointer-events: auto; }
+@media (hover: hover) { .msg:hover .acts { opacity: 1; pointer-events: auto; } .act:hover:not(:disabled) { color: var(--text); background: var(--surface-2); } }
+.msg.locked .branch, .busy .branch { display: none; }
+.msg.editing .bubble > :not(img), .msg.editing .meta { display: none; }
+.msg.editing .bubble { font-size: 0; }
+.msg.editing .bubble:not(:has(img)) { display: none; }
+.editor { width: 100%; }
+.editor textarea { width: 100%; resize: vertical; min-height: 72px; padding: 10px 14px; border-radius: 14px; border: 1px solid var(--accent);
+  background: var(--surface); color: var(--text); font: inherit; line-height: 1.5; outline: none; }
+.editor .hint { font-size: 12px; color: var(--muted); margin: 2px 4px 0; }
+.editor .row-btns { justify-content: flex-end; }
+#notice { margin: 0 12px 8px; padding: 8px 12px; border-radius: 12px; background: var(--surface-2); color: var(--text); font-size: 13px; }
 .bubble img { display: block; max-width: 100%; max-height: 320px; border-radius: 12px; margin: 2px 0 6px; }
 .msg.out .bubble { opacity: .78; }
 .cut-divider { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; margin: 14px 0; }

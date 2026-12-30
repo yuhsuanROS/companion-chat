@@ -28,6 +28,7 @@ log = logging.getLogger("chat")
 class Job:
     thread_id: int
     user_message_id: int
+    regenerate: bool = False      # 這則已經有回覆，要多產生一個版本
     events: list[dict] = field(default_factory=list)
     done: bool = False
     cond: asyncio.Condition = field(default_factory=asyncio.Condition)
@@ -112,22 +113,32 @@ class ChatService:
         return job if job and not job.done else None
 
     # ---- 對外入口 ----
-    def start(self, thread_id: int, user_message_id: int) -> Job:
+    def start(self, thread_id: int, user_message_id: int, regenerate: bool = False) -> Job:
+        """regenerate：原本的回覆留著，新的完整收到後才換過去；失敗就維持原狀。"""
         if self.running(thread_id):
             raise RuntimeError("這條對話串正在產生回覆")
-        self.db.update_message(user_message_id, status="pending", error=None)
-        job = Job(thread_id, user_message_id)
+        if not regenerate:
+            self.db.update_message(user_message_id, status="pending", error=None)
+        job = Job(thread_id, user_message_id, regenerate)
         self.jobs[thread_id] = job
         task = asyncio.create_task(self._run(job))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
         return job
 
+    def add_user_message(self, tid: int, content: str, images: list[str], parent_id: int | None = None) -> int:
+        """先寫入再呼叫 API（F2）。給 parent_id 就是編輯出來的新版本。"""
+        uid = self.db.add_message(tid, "user", content, images, status="pending", parent_id=parent_id)
+        self.db.update_message(uid, tokens=self.ctx.estimate_message(self.db.get_message(uid)), tokens_src="estimate")
+        self.db.touch_thread(tid)
+        return uid
+
     # ---- 主要流程 ----
     async def _run(self, job: Job):
         tid, uid = job.thread_id, job.user_message_id
         try:
-            await job.emit({"type": "status", "state": "preparing"})
+            await job.emit({"type": "status", "state": "preparing", "regenerate": job.regenerate,
+                            "user_message": self.view([self.db.get_message(uid)])[0]})
             for attempt in range(2):
                 await self.maybe_truncate(tid, uid, job)
                 await self._index_history(tid, job)
@@ -164,15 +175,17 @@ class ChatService:
             # 回覆完整收到才寫入（不留半截）
             vis_out = max(usage.output_tokens - usage.reasoning_tokens, 0)
             aid = self.db.add_message(tid, "assistant", final_text,
-                                      tokens=vis_out or None, tokens_src="usage" if vis_out else None)
+                                      tokens=vis_out or None, tokens_src="usage" if vis_out else None,
+                                      parent_id=uid)
             self.db.update_message(uid, status="ok", error=None)
             self.db.finish_request(rid, "ok", usage_id=self.record_usage(tid, uid, "chat", usage))
             if usage.input_tokens:   # 用實際數字校正本地估算
                 self.db.set_token_scale(tid, self.ctx.calibrate(usage.input_tokens, prep.history,
                                                                 prep.fixed.estimate + prep.retrieval_estimate))
             self.db.touch_thread(tid)
-            await job.emit({"type": "done", "message": self.with_time(self.db.get_message(aid)),
-                            "user_message": self.with_time(self.db.get_message(uid)),
+            user_message, message = self.view([self.db.get_message(uid), self.db.get_message(aid)])
+            await job.emit({"type": "done", "message": message, "user_message": user_message,
+                            "context_from": self.context_from(self.db.get_thread(tid)),
                             "usage": {"input": usage.input_tokens, "cached": usage.cached_tokens,
                                       "output": usage.output_tokens,
                                       "cache_write": usage.cache_write_tokens, "retrieved": len(prep.chunk_ids),
@@ -184,14 +197,27 @@ class ChatService:
             else:
                 log.exception("產生回覆失敗")
             msg = str(e) or e.__class__.__name__
-            self.db.update_message(uid, status="failed", error=msg[:2000])
-            await job.emit({"type": "error", "error": msg,
-                            "user_message": self.with_time(self.db.get_message(uid))})
+            if not job.regenerate:
+                self.db.update_message(uid, status="failed", error=msg[:2000])
+            await job.emit({"type": "error", "error": msg, "regenerate": job.regenerate,
+                            "user_message": self.view([self.db.get_message(uid)])[0]})
 
-    def with_time(self, m: dict | None) -> dict | None:
-        if m:
+    @staticmethod
+    def context_from(thread: dict) -> int:
+        """id 大於這個值的訊息，原文還在上下文裡，也才能編輯、重新生成或切換版本。"""
+        return max(thread["cut_message_id"], thread["omit_message_id"])
+
+    def view(self, messages: list[dict]) -> list[dict]:
+        """補上畫面要用的欄位：當地時間、是否在上下文裡、有哪些版本。全部要在同一條對話串。"""
+        if not messages:
+            return []
+        start = self.context_from(self.db.get_thread(messages[0]["thread_id"]))
+        versions = self.db.versions(messages)
+        for m in messages:
             m["local_time"] = self.ctx.local_time(m["created_at"]).strftime("%Y-%m-%d %H:%M")
-        return m
+            m["in_context"] = m["id"] > start
+            m["versions"] = versions[m["id"]]
+        return messages
 
     # ---- 上下文門檻（介面上可以改）----
     def context_settings(self) -> dict:
@@ -222,8 +248,7 @@ class ChatService:
 
     def _window(self, thread: dict, uid: int) -> list[dict]:
         """目前會送出的原文：截斷點（或暫時略過的位置）之後，到本輪訊息為止。"""
-        return self.db.context_messages(thread["id"], max(thread["cut_message_id"], thread["omit_message_id"]),
-                                        upto_id=uid)
+        return self.db.context_messages(thread["id"], self.context_from(thread), upto_id=uid)
 
     def _measure(self, thread: dict, fixed: FixedBlocks, history: list[dict]) -> tuple[float, int, list[int]]:
         """回傳（校正倍率、固定區塊的 token 數、歷史各則的 token 數）。"""
@@ -233,7 +258,7 @@ class ChatService:
     def context_info(self, tid: int) -> dict:
         """給畫面顯示：目前的長度與預算、摘要狀態。"""
         thread, fixed = self.db.get_thread(tid), self._fixed(tid)
-        history = self.db.context_messages(tid, max(thread["cut_message_id"], thread["omit_message_id"]))
+        history = self.db.context_messages(tid, self.context_from(thread))
         _, overhead, sizes = self._measure(thread, fixed, history)
         return {"context_estimate": overhead + sum(sizes), "upper_tokens": self.limits.soft,
                 "lower_tokens": self.limits.target, "limits": asdict(self.limits),
@@ -437,11 +462,11 @@ class ChatService:
 
     async def compact(self, tid: int) -> int:
         """手動把對話串截到門檻內（例如匯入很長的舊紀錄後）。回傳截斷次數。"""
-        last = self.db.one("SELECT id FROM messages WHERE thread_id=? ORDER BY id DESC LIMIT 1", (tid,))
+        last = self.db.last_message_id(tid)
         if not last:
             return 0
         n = 0
-        while n < 50 and await self.maybe_truncate(tid, last["id"], strict=True):
+        while n < 50 and await self.maybe_truncate(tid, last, strict=True):
             n += 1
         await self._index_history(tid)
         return n

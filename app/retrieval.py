@@ -163,7 +163,7 @@ class RetrievalIndex:
             cut = t["cut_message_id"]
             if cut <= start:
                 return 0
-            msgs = self.db.q("SELECT * FROM messages WHERE thread_id=? AND id>? AND id<=? ORDER BY id",
+            msgs = self.db.q("SELECT * FROM messages WHERE thread_id=? AND active=1 AND id>? AND id<=? ORDER BY id",
                              (thread_id, start, cut))
             turns: list[list] = []
             for m in msgs:

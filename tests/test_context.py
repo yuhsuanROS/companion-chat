@@ -355,7 +355,8 @@ def test_messages_cannot_be_deleted_or_rewritten(tmp_path):
     cfg, db, p, svc = make(tmp_path)
     tid = db.create_thread("t")
     mid = db.add_message(tid, "user", "原文")
-    for sql in ("DELETE FROM messages", "UPDATE messages SET content='x'", "UPDATE messages SET created_at='x'"):
+    for sql in ("DELETE FROM messages", "UPDATE messages SET content='x'", "UPDATE messages SET created_at='x'",
+                "UPDATE messages SET parent_id=9"):
         with pytest.raises(sqlite3.IntegrityError):
             db.x(sql)
     db.update_message(mid, status="failed", tokens=3)
@@ -393,11 +394,12 @@ def test_upgrade_from_v1(tmp_path):
     c.close()
     for _ in range(2):         # 開第二次不會再升級
         db = DB(path)
-        assert [tuple(r) for r in db.q("SELECT * FROM messages")] == before
+        assert [tuple(r)[:len(before[0])] for r in db.q("SELECT * FROM messages")] == before
+        assert [r[0] for r in db.q("SELECT parent_id FROM messages ORDER BY id")] == list(range(10))
         assert [(s["from_msg_id"], s["to_msg_id"]) for s in db.summaries(1)] == [(1, 4), (5, 6)]
         assert len(db.summaries(1, include_superseded=True)) == 4
         db.close()
-    old = sqlite3.connect(tmp_path / "chat.sqlite3.before-v2")
+    old = sqlite3.connect(tmp_path / "chat.sqlite3.before-v3")
     assert old.execute("SELECT COUNT(*) FROM summaries").fetchone()[0] == 4
     assert old.execute("PRAGMA user_version").fetchone()[0] == 0
 

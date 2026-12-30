@@ -2,7 +2,7 @@
 const $ = (s) => document.querySelector(s);
 const state = {
   threadId: null, threads: [], oldestId: null, hasMore: false, loadingMore: false,
-  busy: false, name: "Chat", pendingImages: [], cutId: 0, lastDay: null, firstDay: null,
+  busy: false, name: "Chat", pendingImages: [], cutId: 0, contextFrom: 0, lastDay: null, firstDay: null,
 };
 const scroller = $("#scroller"), list = $("#messages"), input = $("#input"), sendBtn = $("#send");
 
@@ -65,9 +65,10 @@ async function openThread(id) {
   state.oldestId = null; state.hasMore = false; state.lastDay = null; state.firstDay = null;
   setTitle(); renderThreadList();
   const info = await api(`/api/threads/${id}`);
-  state.cutId = info.cut_message_id;
+  if (id !== state.threadId) return;
+  state.cutId = info.cut_message_id; state.contextFrom = info.context_from;
   await loadPage(true);
-  if (info.running) attachStream();
+  if (info.running && id === state.threadId) attachStream(info.replying_to);
 }
 
 // ---------- 訊息（F1：往上捲動分頁載入）----------
@@ -101,6 +102,7 @@ async function loadPage(initial) {
     if (initial) state.lastDay = day;
     list.prepend(frag);
     state.oldestId = data.messages[0].id;
+    refreshActions();
     if (initial) scrollToBottom();
     else scroller.scrollTop = prevTop + (scroller.scrollHeight - prevHeight);
   } finally {
@@ -114,7 +116,7 @@ new IntersectionObserver((entries) => {
 
 function dayDivider(d) {
   const el = document.createElement("div");
-  el.className = "day-divider"; el.textContent = d;
+  el.className = "day-divider"; el.textContent = d; el.dataset.day = d;
   return el;
 }
 function cutDivider() {
@@ -125,7 +127,7 @@ function cutDivider() {
 function renderMsg(m) {
   const el = document.createElement("div");
   el.className = `msg ${m.role}` + (m.id && m.id <= state.cutId ? " out" : "") + (m.status === "failed" ? " failed" : "");
-  el.dataset.id = m.id;
+  el.dataset.id = m.id; el.dataset.day = (m.local_time || "").slice(0, 10);
   const b = document.createElement("div");
   b.className = "bubble";
   for (const img of m.images || []) {
@@ -140,10 +142,155 @@ function renderMsg(m) {
   el.appendChild(b);
   const meta = document.createElement("div");
   meta.className = "meta";
-  meta.textContent = (m.local_time || "").slice(11, 16) + (m.status === "pending" ? " · 等待回覆" : "");
+  const time = document.createElement("span");
+  time.className = "time";
+  time.textContent = (m.local_time || "").slice(11, 16) + (m.status === "pending" ? " · 等待回覆" : "");
+  meta.appendChild(time);
+  if (m.id) addActions(el, meta, m);
   el.appendChild(meta);
   if (m.status === "failed") addRetry(el, m);
   return el;
+}
+
+// ---------- 複製、編輯、重新生成、切換版本 ----------
+const ICONS = {
+  copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4V5a1 1 0 011-1h10v1"/>',
+  done: '<path d="M5 13l4 4L19 7"/>',
+  edit: '<path d="M4 20h4L19 9l-4-4L4 16z"/>',
+  redo: '<path d="M20 11a8 8 0 10-2.3 6.3M20 4v7h-7"/>',
+  prev: '<path d="M15 5l-7 7 7 7"/>',
+  next: '<path d="M9 5l7 7-7 7"/>',
+};
+function iconBtn(icon, label, onclick, cls = "") {
+  const b = document.createElement("button");
+  b.className = `act ${cls}`; b.title = label; b.setAttribute("aria-label", label);
+  b.innerHTML = `<svg viewBox="0 0 24 24">${ICONS[icon]}</svg>`;
+  b.onclick = (e) => { e.stopPropagation(); onclick(b); };
+  return b;
+}
+function addActions(el, meta, m) {
+  const versions = m.versions || [m.id];
+  if (versions.length > 1) {
+    const i = versions.indexOf(m.id), pager = document.createElement("span");
+    pager.className = "pager";
+    const prev = iconBtn("prev", "上一個版本", () => selectVersion(m, versions[i - 1]), "branch");
+    const next = iconBtn("next", "下一個版本", () => selectVersion(m, versions[i + 1]), "branch");
+    prev.disabled = i === 0; next.disabled = i === versions.length - 1;
+    pager.append(prev, `${i + 1} / ${versions.length}`, next);
+    meta.appendChild(pager);
+  }
+  const acts = document.createElement("span");
+  acts.className = "acts";
+  if (m.content) acts.appendChild(iconBtn("copy", "複製文字", (b) => copyText(m.content, b)));
+  if (m.role === "user") acts.appendChild(iconBtn("edit", "編輯", () => startEdit(el, m), "branch"));
+  else acts.appendChild(iconBtn("redo", "重新生成", () => regenerate(m), "branch"));
+  meta.appendChild(acts);
+}
+// 最後兩則一直顯示按鈕；其他的滑過或點一下才出現。已經整理進摘要的不能再換版本
+function refreshActions() {
+  const els = [...list.querySelectorAll(".msg")];
+  els.forEach((el, i) => {
+    el.classList.toggle("tail", i >= els.length - 2);
+    el.classList.toggle("locked", +el.dataset.id <= state.contextFrom);
+  });
+}
+list.addEventListener("click", (e) => {
+  const el = e.target.closest(".msg");
+  if (!el || e.target.closest("button,textarea,a") || String(getSelection())) return;
+  const on = !el.classList.contains("show");
+  list.querySelectorAll(".msg.show").forEach((x) => x.classList.remove("show"));
+  el.classList.toggle("show", on);
+});
+
+async function copyText(text, btn) {
+  let ok = false;
+  try { await navigator.clipboard.writeText(text); ok = true; } catch {
+    // 不是 HTTPS（例如用區網 IP 開）時沒有剪貼簿 API，改用舊的方法
+    const t = document.createElement("textarea");
+    t.value = text; t.readOnly = true; t.style.cssText = "position:fixed;top:0;opacity:0";
+    document.body.appendChild(t); t.select(); t.setSelectionRange(0, text.length);
+    try { ok = document.execCommand("copy"); } catch {}
+    t.remove();
+  }
+  if (!ok) return notice("複製失敗，請長按文字選取");
+  const svg = btn.querySelector("svg");
+  svg.innerHTML = ICONS.done;
+  setTimeout(() => (svg.innerHTML = ICONS.copy), 1200);
+}
+
+function startEdit(el, m) {
+  if (state.busy || el.querySelector(".editor")) return;
+  const box = document.createElement("div");
+  box.className = "editor";
+  box.innerHTML = `<textarea></textarea><div class="hint">會存成新版本並重新回覆，原本的對話仍保留。</div>
+    <div class="row-btns"><button class="pill ghost">取消</button><button class="pill">送出</button></div>`;
+  const ta = box.querySelector("textarea"), [cancel, ok] = box.querySelectorAll("button");
+  const fit = () => { ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight + 2, window.innerHeight * 0.5) + "px"; };
+  const close = () => { box.remove(); el.classList.remove("editing"); };
+  const submit = () => {
+    const content = ta.value.trim();
+    if (state.busy || (!content && !(m.images || []).length)) return;
+    submitEdit(m, content);
+  };
+  ta.value = m.content; ta.oninput = fit;
+  cancel.onclick = close; ok.onclick = submit;
+  ta.onkeydown = (e) => {
+    if (e.isComposing) return;
+    if (e.key === "Escape") close();
+    else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); submit(); }
+  };
+  el.classList.add("editing");
+  el.querySelector(".bubble").after(box);
+  fit(); ta.focus();
+}
+async function submitEdit(m, content) {
+  dropAfter(m.parent_id);
+  const el = appendLive({ id: 0, role: "user", content, images: m.images, local_time: nowLocal(), status: "pending" });
+  scrollToBottom();
+  await runStream(`/api/messages/${m.id}/edit`, { content }, el, { from: m.parent_id });
+}
+async function regenerate(m) {
+  if (state.busy) return;
+  dropAfter(m.parent_id);
+  await runStream(`/api/messages/${m.id}/regenerate`, null, null, { from: m.parent_id, regenerate: true });
+}
+async function selectVersion(m, id) {
+  if (state.busy) return;
+  const tid = state.threadId;
+  state.busy = true;
+  try {
+    const data = await api(`/api/messages/${id}/select`, { method: "POST" });
+    if (tid !== state.threadId) return;
+    dropAfter(m.parent_id);
+    data.messages.forEach(appendLive);
+    const el = list.querySelector(`.msg[data-id="${id}"]`);
+    if (el) el.scrollIntoView({ block: "nearest" });
+  } catch (e) { notice(e.message); } finally { state.busy = false; }
+}
+// 移除某則之後的畫面，準備換成另一個版本
+function dropAfter(id) {
+  while (list.lastElementChild) {
+    const x = list.lastElementChild;
+    if (x.classList.contains("msg") && +x.dataset.id && +x.dataset.id <= id) break;
+    if (x.classList.contains("cut-divider")) break;
+    x.remove();
+  }
+  const days = list.querySelectorAll(".day-divider");
+  state.lastDay = days.length ? days[days.length - 1].dataset.day : null;
+}
+async function reloadAfter(id) {
+  const tid = state.threadId;
+  const data = await api(`/api/threads/${tid}/messages?after=${id}`);
+  if (tid !== state.threadId) return;
+  dropAfter(id);
+  data.messages.forEach(appendLive);
+}
+let noticeTimer = 0;
+function notice(text) {
+  const el = $("#notice");
+  el.textContent = text; el.hidden = false;
+  clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => (el.hidden = true), 5000);
 }
 function addRetry(el, m) {
   el.classList.add("failed");
@@ -174,6 +321,7 @@ function appendLive(m) {
   $("#empty").hidden = true;
   // 新訊息出現後，舊的失敗訊息就不能再重送
   list.querySelectorAll(".retry").forEach((b) => { if (!el.contains(b)) b.hidden = true; });
+  refreshActions();
   return el;
 }
 
@@ -200,10 +348,11 @@ async function retry(mid, el) {
   el.querySelectorAll(".err,.retry").forEach((x) => x.remove());
   await runStream(`/api/messages/${mid}/retry`, null, el);
 }
-async function attachStream() {
+async function attachStream(mid) {
   if (state.busy) return;
-  const els = list.querySelectorAll(".msg.user");
-  await runStream(`/api/threads/${state.threadId}/stream`, undefined, els[els.length - 1] || null, "GET");
+  dropAfter(mid);      // 重新生成時，畫面上可能還有舊的回覆
+  await runStream(`/api/threads/${state.threadId}/stream`, undefined, list.querySelector(`.msg[data-id="${mid}"]`),
+                  { method: "GET" });
 }
 
 function thinkingBubble() {
@@ -214,8 +363,9 @@ function thinkingBubble() {
   return el;
 }
 
-async function runStream(url, body, userEl, method = "POST") {
-  state.busy = true; sendBtn.disabled = true;
+// from：編輯或重新生成時，這則之後的畫面已經換掉，失敗時要從伺服器重新載入
+async function runStream(url, body, userEl, { method = "POST", from = null, regenerate = false } = {}) {
+  state.busy = true; sendBtn.disabled = true; list.classList.add("busy");
   const tid = state.threadId;
   const live = thinkingBubble();
   if (nearBottom()) scrollToBottom();
@@ -225,9 +375,17 @@ async function runStream(url, body, userEl, method = "POST") {
   const timer = setInterval(() => {
     if (!text) label.textContent = `${phase} ${Math.round((Date.now() - started) / 1000)} 秒`;
   }, 1000);
-  const fail = (msg, userMsg) => {
+  let accepted = false;
+  const fail = async (msg, userMsg) => {
     live.remove();
-    if (userEl) addRetry(userEl, userMsg || { id: +userEl.dataset.id, error: msg });
+    if (regenerate || (from !== null && !accepted)) {   // 沒有產生新版本：回到原本的對話
+      notice(regenerate ? `重新生成失敗，保留原本的回覆：${msg}` : `編輯沒有送出：${msg}`);
+      if (from !== null) await reloadAfter(from).catch(() => {});
+      return;
+    }
+    if (!userEl) return;
+    if (userMsg) { userEl.replaceWith(renderMsg(userMsg)); refreshActions(); }   // 帶出編輯與版本按鈕
+    else addRetry(userEl, { id: +userEl.dataset.id, error: msg });
   };
   try {
     const res = await fetch(url, { method, headers: { "Content-Type": "application/json" },
@@ -250,6 +408,11 @@ async function runStream(url, body, userEl, method = "POST") {
         const ev = JSON.parse(line.slice(5));
         if (tid !== state.threadId) continue;
         if (ev.type === "status") {
+          if (ev.user_message) {      // 伺服器已經存好這則訊息
+            accepted = true;
+            if (ev.regenerate) { regenerate = true; from = ev.user_message.id; }
+            else if (userEl) userEl.dataset.id = ev.user_message.id;
+          }
           phase = { summarizing: `整理較早的對話（${ev.count} 則）`, indexing: "建立記憶索引",
                     retrieving: "回想中", preparing: "準備中" }[ev.state] || "思考中";
         } else if (ev.type === "reasoning") {
@@ -261,10 +424,8 @@ async function runStream(url, body, userEl, method = "POST") {
           if (stick) scrollToBottom();
         } else if (ev.type === "done") {
           finished = true;
-          if (userEl && ev.user_message) {
-            userEl.dataset.id = ev.user_message.id;
-            userEl.querySelector(".meta").textContent = ev.user_message.local_time.slice(11, 16);
-          }
+          state.contextFrom = ev.context_from;
+          if (userEl && ev.user_message) userEl.replaceWith(renderMsg(ev.user_message));
           live.remove();
           const m = ev.message;
           const stick = nearBottom();
@@ -272,16 +433,16 @@ async function runStream(url, body, userEl, method = "POST") {
           if (stick) scrollToBottom();
         } else if (ev.type === "error") {
           finished = true;
-          fail(ev.error, ev.user_message);
+          await fail(ev.error, ev.user_message);
         }
       }
     }
     if (!finished) throw new Error("連線中斷，回覆可能還在伺服器上產生，稍後重新整理看看");
   } catch (e) {
-    if (tid === state.threadId) fail(e.message);
+    if (tid === state.threadId) await fail(e.message);
   } finally {
     clearInterval(timer);
-    state.busy = false; sendBtn.disabled = false;
+    state.busy = false; sendBtn.disabled = false; list.classList.remove("busy");
     loadThreads().catch(() => {});
   }
 }
@@ -441,9 +602,9 @@ document.addEventListener("visibilitychange", async () => {
   if (document.visibilityState !== "visible" || state.busy || !state.threadId) return;
   const info = await api(`/api/threads/${state.threadId}`).catch(() => null);
   if (!info) return;
-  if (info.running) attachStream();
+  if (info.running) openThread(state.threadId);
   else {
-    const last = list.querySelector(".msg:last-of-type");
+    const last = [...list.querySelectorAll(".msg")].pop();
     const data = await api(`/api/threads/${state.threadId}/messages?limit=1`).catch(() => null);
     if (data && data.messages[0] && (!last || +last.dataset.id !== data.messages[0].id)) openThread(state.threadId);
   }

@@ -16,7 +16,7 @@ from pydantic import BaseModel
 
 from .chat import ChatService
 from .config import Config, load_config
-from .db import DB
+from .db import DB, BranchError
 from .embed import Embedder
 from .providers import Provider, make_provider
 from .retrieval import make_retrieval
@@ -47,6 +47,11 @@ class ContextSettings(BaseModel):
 class SendBody(BaseModel):
     content: str = ""
     images: list[str] = []
+
+
+class EditBody(BaseModel):
+    content: str = ""
+    images: list[str] | None = None   # 不給 = 沿用原本的附圖
 
 
 def create_app(cfg: Config | None = None, provider: Provider | None = None,
@@ -111,39 +116,83 @@ def create_app(cfg: Config | None = None, provider: Provider | None = None,
     @app.get("/api/threads/{tid}")
     def thread_info(tid: int):
         t = thread_or_404(tid)
-        t.update(running=service.running(tid) is not None, **service.context_info(tid))
+        job = service.running(tid)
+        t.update(running=job is not None, replying_to=job.user_message_id if job else None,
+                 context_from=service.context_from(t), **service.context_info(tid))
         return t
 
     # ---- 訊息（F1）----
     @app.get("/api/threads/{tid}/messages")
-    def messages(tid: int, before: int | None = None, limit: int = 50):
-        t = thread_or_404(tid)
+    def messages(tid: int, before: int | None = None, after: int | None = None, limit: int = 50):
+        """往前分頁用 before；after 則是目前選定的那一條上，這個編號之後的全部訊息（換版本後重新載入用）。"""
+        thread_or_404(tid)
+        if after is not None:
+            return {"messages": service.view(db.context_messages(tid, after)), "has_more": False}
         limit = max(1, min(limit, 200))
         rows = db.page_messages(tid, before, limit + 1)
         has_more = len(rows) > limit
-        rows = rows[-limit:]
-        for m in rows:
-            m["in_context"] = m["id"] > max(t["cut_message_id"], t["omit_message_id"])
-            m["local_time"] = service.ctx.local_time(m["created_at"]).strftime("%Y-%m-%d %H:%M")
-        return {"messages": rows, "has_more": has_more}
+        return {"messages": service.view(rows[-limit:]), "has_more": has_more}
+
+    def check_content(content: str, images: list[str]):
+        if not content.strip() and not images:
+            raise HTTPException(400, "訊息是空的")
+        for name in images:
+            if "/" in name or "\\" in name or not (cfg.images_dir / name).exists():
+                raise HTTPException(400, f"找不到圖片 {name}")
 
     @app.post("/api/threads/{tid}/messages")
     async def send(tid: int, body: SendBody):
         thread_or_404(tid)
-        if not body.content.strip() and not body.images:
-            raise HTTPException(400, "訊息是空的")
-        for name in body.images:
-            if "/" in name or "\\" in name or not (cfg.images_dir / name).exists():
-                raise HTTPException(400, f"找不到圖片 {name}")
+        check_content(body.content, body.images)
         if service.running(tid):
             raise HTTPException(409, "上一則還在回覆中")
-        # 先寫入再呼叫 API（F2）
-        uid = db.add_message(tid, "user", body.content, body.images, status="pending")
-        msg = db.get_message(uid)
-        msg["tokens"] = service.ctx.estimate_message(msg)
-        db.update_message(uid, tokens=msg["tokens"], tokens_src="estimate")
-        db.touch_thread(tid)
-        return sse(service.start(tid, uid))
+        return sse(service.start(tid, service.add_user_message(tid, body.content, body.images)))
+
+    # ---- 編輯、重新生成、切換版本：都是新增或改選，原本的訊息不動 ----
+    def branchable(mid: int, role: str | None = None) -> dict:
+        m = db.get_message(mid)
+        if not m or (role and m["role"] != role):
+            raise HTTPException(404, "找不到訊息")
+        if service.running(m["thread_id"]):
+            raise HTTPException(409, "回覆中，稍後再試")
+        return m
+
+    @app.post("/api/messages/{mid}/edit")
+    async def edit_message(mid: int, body: EditBody):
+        """把使用者訊息存成新版本，並從這裡重新產生回覆。"""
+        m = branchable(mid, "user")
+        images = m["images"] if body.images is None else body.images
+        check_content(body.content, images)
+        if not m["active"]:
+            raise HTTPException(409, "這則訊息不在目前選定的對話裡")
+        try:
+            uid = service.add_user_message(m["thread_id"], body.content, images, parent_id=m["parent_id"])
+        except BranchError as e:
+            raise HTTPException(409, str(e))
+        return sse(service.start(m["thread_id"], uid))
+
+    @app.post("/api/messages/{mid}/regenerate")
+    async def regenerate(mid: int):
+        """替一則回覆多產生一個版本。"""
+        m = branchable(mid, "assistant")
+        prev = db.get_message(m["parent_id"]) if m["parent_id"] else None
+        if not m["active"]:
+            raise HTTPException(409, "這則訊息不在目前選定的對話裡")
+        if not prev or prev["role"] != "user":
+            raise HTTPException(400, "這則回覆前面沒有你的訊息，不能重新生成")
+        if prev["id"] <= service.context_from(db.get_thread(m["thread_id"])):
+            raise HTTPException(409, "這則訊息已經整理進摘要，不能再換版本")
+        return sse(service.start(m["thread_id"], prev["id"], regenerate=True))
+
+    @app.post("/api/messages/{mid}/select")
+    async def select_version(mid: int):
+        """改用這個版本，連同它後面原本的對話。回傳從這則開始的訊息。"""
+        m = branchable(mid)
+        try:
+            db.select_version(mid)
+        except BranchError as e:
+            raise HTTPException(409, str(e))
+        return {"messages": service.view(db.context_messages(m["thread_id"], m["parent_id"]))}
 
     @app.post("/api/messages/{mid}/retry")
     async def retry(mid: int):
@@ -152,8 +201,7 @@ def create_app(cfg: Config | None = None, provider: Provider | None = None,
             raise HTTPException(404, "找不到訊息")
         if m["status"] != "failed":
             raise HTTPException(400, "這則訊息沒有失敗")
-        last = db.one("SELECT id FROM messages WHERE thread_id=? ORDER BY id DESC LIMIT 1", (m["thread_id"],))
-        if last["id"] != mid:
+        if db.last_message_id(m["thread_id"]) != mid:
             raise HTTPException(400, "只能重送最後一則訊息")
         if service.running(m["thread_id"]):
             raise HTTPException(409, "上一則還在回覆中")

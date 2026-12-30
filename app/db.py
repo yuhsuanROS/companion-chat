@@ -1,6 +1,9 @@
 """SQLite 存取層。每則訊息寫入後立刻 commit（F2）。
 
 原始訊息只新增：資料庫的 trigger 會擋下刪除訊息、或改動訊息內容的操作。
+編輯和重新生成也是新增一則：每則訊息用 parent_id 記住上一則是誰，同一個 parent 底下的幾則互為版本。
+active=1 的訊息就是目前選定的那一條；上下文、摘要、檢索和畫面都只看它。
+新增的訊息 id 一定比 parent 大，所以選定的那一條照 id 排序就是對話順序。
 摘要也只新增：被取代的摘要改成 status='superseded'，不刪除。
 """
 from __future__ import annotations
@@ -42,7 +45,10 @@ CREATE TABLE IF NOT EXISTS messages (
     status      TEXT NOT NULL DEFAULT 'ok',   -- ok / pending / failed（只有使用者訊息會 pending/failed）
     error       TEXT,
     tokens      INTEGER,                      -- 這則訊息在輸入中大約占多少 token
-    tokens_src  TEXT                          -- 'usage'（由 API 回傳推得）或 'estimate'
+    tokens_src  TEXT,                         -- 'usage'（由 API 回傳推得）或 'estimate'
+    parent_id   INTEGER,                      -- 上一則訊息；0 = 對話的開頭
+    chosen      INTEGER NOT NULL DEFAULT 1,   -- 同一個 parent 底下，選用的是不是這個版本
+    active      INTEGER NOT NULL DEFAULT 1    -- 是否在目前選定的那一條上
 );
 CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id, id);
 
@@ -138,7 +144,15 @@ BEFORE UPDATE OF id, thread_id, role, content, images, created_at ON messages
 BEGIN SELECT RAISE(ABORT, '原始訊息不可修改'); END;
 """
 
-SCHEMA_VERSION = 2
+# 要等舊資料庫補完欄位才能建立
+SCHEMA_AFTER_COLUMNS = """
+CREATE INDEX IF NOT EXISTS idx_messages_parent ON messages(parent_id);
+CREATE TRIGGER IF NOT EXISTS messages_no_reparent
+BEFORE UPDATE OF parent_id ON messages WHEN OLD.parent_id IS NOT NULL
+BEGIN SELECT RAISE(ABORT, '訊息的前後關係不可修改'); END;
+"""
+
+SCHEMA_VERSION = 3
 
 # 舊資料庫要補的欄位（只加欄位，不動既有資料）
 NEW_COLUMNS = {
@@ -147,8 +161,13 @@ NEW_COLUMNS = {
     "summaries": ["level INTEGER NOT NULL DEFAULT 1", "status TEXT NOT NULL DEFAULT 'active'",
                   "superseded_by INTEGER", "source_ids TEXT NOT NULL DEFAULT '[]'",
                   "kind TEXT NOT NULL DEFAULT 'auto'", "model TEXT", "prompt_version TEXT", "note TEXT"],
+    "messages": ["parent_id INTEGER", "chosen INTEGER NOT NULL DEFAULT 1", "active INTEGER NOT NULL DEFAULT 1"],
     "usage": ["status TEXT NOT NULL DEFAULT 'ok'"],
 }
+
+
+class BranchError(Exception):
+    """這則訊息現在不能編輯、重新生成或切換版本。"""
 
 
 def now_utc() -> str:
@@ -190,10 +209,15 @@ class DB:
                     self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col}")
         if upgrade:
             with self.tx():
-                self._retire_duplicate_summaries()
+                if version < 2:
+                    self._retire_duplicate_summaries()
+                # 舊版的對話都是一直線：上一則就是同一條對話串裡的前一個 id
+                self.conn.execute("""UPDATE messages SET parent_id=COALESCE((SELECT MAX(p.id) FROM messages p
+                    WHERE p.thread_id=messages.thread_id AND p.id<messages.id), 0) WHERE parent_id IS NULL""")
                 self.conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         else:
             self.conn.execute(f"PRAGMA user_version={max(version, SCHEMA_VERSION)}")
+        self.conn.executescript(SCHEMA_AFTER_COLUMNS)
 
     def _retire_duplicate_summaries(self):
         """舊版在中斷後重送會留下範圍重複的摘要。保留涵蓋較廣（相同時較新）的那一段，其餘標為已取代。"""
@@ -250,7 +274,7 @@ class DB:
 
     def list_threads(self) -> list[dict]:
         rows = self.q("""
-            SELECT t.*, (SELECT COUNT(*) FROM messages m WHERE m.thread_id=t.id) AS message_count
+            SELECT t.*, (SELECT COUNT(*) FROM messages m WHERE m.thread_id=t.id AND m.active=1) AS message_count
             FROM threads t ORDER BY t.updated_at DESC, t.id DESC""")
         return [dict(r) for r in rows]
 
@@ -281,13 +305,65 @@ class DB:
     # ---- messages ----
     def add_message(self, thread_id: int, role: str, content: str, images: list[str] | None = None,
                     status: str = "ok", created_at: str | None = None, tokens: int | None = None,
-                    tokens_src: str | None = None) -> int:
-        mid = self.x(
-            "INSERT INTO messages(thread_id, role, content, images, created_at, status, tokens, tokens_src) "
-            "VALUES (?,?,?,?,?,?,?,?)",
-            (thread_id, role, content, json.dumps(images or [], ensure_ascii=False),
-             created_at or now_utc(), status, tokens, tokens_src))
+                    tokens_src: str | None = None, parent_id: int | None = None) -> int:
+        """新增一則訊息並選用它。不給 parent_id 就接在目前的最後一則後面。
+
+        給了 parent_id 而它後面已經有訊息時，就是新版本：原本的那些留在資料庫，改成未選用。
+        """
+        with self.tx():
+            last = self.last_message_id(thread_id)
+            if parent_id is None:
+                parent_id = last
+            elif parent_id != last:
+                self._check_branch(thread_id, parent_id)
+            mid = self.conn.execute(
+                "INSERT INTO messages(thread_id, role, content, images, created_at, status, tokens, tokens_src, "
+                "parent_id) VALUES (?,?,?,?,?,?,?,?,?)",
+                (thread_id, role, content, json.dumps(images or [], ensure_ascii=False),
+                 created_at or now_utc(), status, tokens, tokens_src, parent_id)).lastrowid
+            if parent_id != last:
+                self._activate(thread_id, parent_id, mid)
         return mid
+
+    # ---- 版本 ----
+    def last_message_id(self, thread_id: int) -> int:
+        r = self.one("SELECT id FROM messages WHERE thread_id=? AND active=1 ORDER BY id DESC LIMIT 1", (thread_id,))
+        return r["id"] if r else 0
+
+    def _check_branch(self, thread_id: int, parent_id: int):
+        """只能在還沒摘要的地方換版本：摘要涵蓋的原文固定是同一條，才不會和後面接不上。"""
+        t = self.get_thread(thread_id)
+        if parent_id < max(t["cut_message_id"], t["omit_message_id"]):
+            raise BranchError("這則訊息已經整理進摘要，不能再換版本")
+        if parent_id and not self.one("SELECT 1 FROM messages WHERE id=? AND thread_id=? AND active=1",
+                                      (parent_id, thread_id)):
+            raise BranchError("這則訊息不在目前選定的對話裡")
+
+    def _activate(self, thread_id: int, parent_id: int, message_id: int):
+        """在 parent 底下改選 message_id，後面接著它上次選用的那一條。"""
+        c = self.conn
+        c.execute("UPDATE messages SET chosen=(id=?) WHERE thread_id=? AND parent_id=?",
+                  (message_id, thread_id, parent_id))
+        c.execute("UPDATE messages SET active=0 WHERE thread_id=? AND id>? AND active=1", (thread_id, parent_id))
+        c.execute("""WITH RECURSIVE path(id) AS (SELECT ? UNION ALL
+                     SELECT m.id FROM messages m JOIN path ON m.parent_id=path.id WHERE m.chosen=1)
+                     UPDATE messages SET active=1 WHERE id IN (SELECT id FROM path)""", (message_id,))
+
+    def select_version(self, message_id: int):
+        with self.tx():
+            m = self.get_message(message_id)
+            if not m["active"]:
+                self._check_branch(m["thread_id"], m["parent_id"])
+                self._activate(m["thread_id"], m["parent_id"], message_id)
+
+    def versions(self, messages: list[dict]) -> dict[int, list[int]]:
+        """每則訊息的所有版本 id（含自己），依新增順序。"""
+        parents = list({m["parent_id"] for m in messages})
+        groups: dict[tuple, list[int]] = {}
+        for r in self.q(f"SELECT id, thread_id, parent_id FROM messages WHERE parent_id IN "
+                        f"({','.join('?' * len(parents))}) ORDER BY id", parents):
+            groups.setdefault((r["thread_id"], r["parent_id"]), []).append(r["id"])
+        return {m["id"]: groups[m["thread_id"], m["parent_id"]] for m in messages}
 
     def update_message(self, message_id: int, **fields: Any):
         if not fields:
@@ -301,16 +377,16 @@ class DB:
 
     def page_messages(self, thread_id: int, before_id: int | None, limit: int) -> list[dict]:
         if before_id:
-            rows = self.q("SELECT * FROM messages WHERE thread_id=? AND id<? ORDER BY id DESC LIMIT ?",
+            rows = self.q("SELECT * FROM messages WHERE thread_id=? AND active=1 AND id<? ORDER BY id DESC LIMIT ?",
                           (thread_id, before_id, limit))
         else:
-            rows = self.q("SELECT * FROM messages WHERE thread_id=? ORDER BY id DESC LIMIT ?",
+            rows = self.q("SELECT * FROM messages WHERE thread_id=? AND active=1 ORDER BY id DESC LIMIT ?",
                           (thread_id, limit))
         return [_msg(r) for r in reversed(rows)]
 
     def context_messages(self, thread_id: int, cut_id: int, upto_id: int | None = None) -> list[dict]:
-        """尚未被截斷、狀態不是 pending 的訊息（失敗的使用者訊息仍算說過的話）。"""
-        sql = "SELECT * FROM messages WHERE thread_id=? AND id>?"
+        """目前選定的那一條上，尚未被截斷的訊息（失敗的使用者訊息仍算說過的話）。"""
+        sql = "SELECT * FROM messages WHERE thread_id=? AND active=1 AND id>?"
         args: list[Any] = [thread_id, cut_id]
         if upto_id is not None:
             sql += " AND id<=?"
@@ -318,12 +394,18 @@ class DB:
         rows = self.q(sql + " ORDER BY id", args)
         return [_msg(r) for r in rows]
 
-    def all_messages(self, thread_id: int) -> list[dict]:
-        return [_msg(r) for r in self.q("SELECT * FROM messages WHERE thread_id=? ORDER BY id", (thread_id,))]
+    def all_messages(self, thread_id: int, active: bool = True) -> list[dict]:
+        """目前選定的那一條；active=False 則是其他沒選用的版本。"""
+        return [_msg(r) for r in self.q("SELECT * FROM messages WHERE thread_id=? AND active=? ORDER BY id",
+                                        (thread_id, int(active)))]
 
     def messages_between(self, thread_id: int, from_id: int, to_id: int) -> list[dict]:
-        return [_msg(r) for r in self.q("SELECT * FROM messages WHERE thread_id=? AND id BETWEEN ? AND ? ORDER BY id",
-                                        (thread_id, from_id, to_id))]
+        """從 to_id 沿著 parent 往回走到 from_id。那一條後來沒被選用，也還是同樣的結果。"""
+        return [_msg(r) for r in self.q("""
+            WITH RECURSIVE path(id, parent_id) AS (
+                SELECT id, parent_id FROM messages WHERE id=? AND thread_id=?
+                UNION ALL SELECT m.id, m.parent_id FROM messages m JOIN path ON m.id=path.parent_id WHERE m.id>=?)
+            SELECT m.* FROM messages m JOIN path ON m.id=path.id ORDER BY m.id""", (to_id, thread_id, from_id))]
 
     # ---- summaries ----
     def summaries(self, thread_id: int, include_superseded: bool = False) -> list[dict]:
@@ -346,6 +428,8 @@ class DB:
         expected_cut 是開始摘要時的截斷點；期間若被別的程序移動過，就整個取消，避免重複或漏掉。
         """
         with self.tx():
+            if not self.get_message(row["to_msg_id"])["active"]:
+                raise RuntimeError("摘要期間切換了版本，這次的結果不採用")
             cur = self.conn.execute("UPDATE threads SET cut_message_id=? WHERE id=? AND cut_message_id=?",
                                     (row["to_msg_id"], row["thread_id"], expected_cut))
             if cur.rowcount != 1:
