@@ -9,11 +9,11 @@ import asyncio
 import hashlib
 import json
 import logging
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any
 
-from .budget import BudgetError, compute_limits, cost_usd
+from .budget import PRESETS, BudgetError, ceiling, check_thresholds, compute_limits, cost_usd
 from .config import Config
 from .context import ContextBuilder, FixedBlocks
 from .db import DB, now_utc
@@ -88,6 +88,14 @@ class ChatService:
         self.provider = provider
         self.retrieval = retrieval
         self.ctx = ContextBuilder(cfg, db)
+        self.defaults = (cfg.context.upper_tokens, cfg.context.lower_tokens)   # config.toml 的值
+        saved = db.get_setting("context")
+        if saved:
+            try:
+                check_thresholds(cfg, saved["upper_tokens"], saved["lower_tokens"])
+                cfg.context = replace(cfg.context, **saved)
+            except (ValueError, KeyError, TypeError) as e:
+                log.warning("介面上設定的上下文門檻不適用目前的模型，改用 config.toml 的值：%s", e)
         self.limits = compute_limits(cfg)
         self.summary_provider = summary_provider or provider
         self.summarizer = Summarizer(cfg, db, self.ctx, self.summary_provider, self.limits.summary,
@@ -184,6 +192,29 @@ class ChatService:
         if m:
             m["local_time"] = self.ctx.local_time(m["created_at"]).strftime("%Y-%m-%d %H:%M")
         return m
+
+    # ---- 上下文門檻（介面上可以改）----
+    def context_settings(self) -> dict:
+        c = self.cfg.context
+        upper, lower = c.upper_tokens, c.lower_tokens
+        return {"upper_tokens": upper, "lower_tokens": lower,
+                "default": {"upper_tokens": self.defaults[0], "lower_tokens": self.defaults[1]},
+                "custom": self.db.get_setting("context") is not None, "max_upper": ceiling(self.cfg),
+                "presets": [p for p in PRESETS if (ceiling(self.cfg) or 10**9) >= p["upper_tokens"]],
+                "limits": asdict(self.limits)}
+
+    def set_context(self, upper: int | None, lower: int | None) -> dict:
+        """改門檻，下一輪生效。都給 None 就回到 config.toml 的值。截斷是在下一輪送出前做，不會動到原文。"""
+        if upper is None and lower is None:
+            self.db.set_setting("context", None)
+            upper, lower = self.defaults
+        else:
+            check_thresholds(self.cfg, upper, lower)
+            self.db.set_setting("context", {"upper_tokens": upper, "lower_tokens": lower})
+        self.cfg.context = replace(self.cfg.context, upper_tokens=upper, lower_tokens=lower)
+        self.limits = compute_limits(self.cfg)
+        self.summarizer.budget = self.limits.summary
+        return self.context_settings()
 
     # ---- 組裝（F4）----
     def _fixed(self, tid: int) -> FixedBlocks:

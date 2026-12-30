@@ -39,6 +39,11 @@ class SummaryEdit(BaseModel):
     content: str
 
 
+class ContextSettings(BaseModel):
+    upper_tokens: int | None = None   # 兩個都不給 = 回到 config.toml 的值
+    lower_tokens: int | None = None
+
+
 class SendBody(BaseModel):
     content: str = ""
     images: list[str] = []
@@ -254,6 +259,22 @@ def create_app(cfg: Config | None = None, provider: Provider | None = None,
                 "core_memory_chars": len(service.ctx.memories()),
                 "retrieval": retrieval.stats() if retrieval else None,
                 "limits": asdict(service.limits)}
+
+    # ---- 上下文門檻 ----
+    @app.get("/api/settings/context")
+    def get_context_settings():
+        return service.context_settings()
+
+    @app.put("/api/settings/context")
+    def put_context_settings(body: ContextSettings):
+        if (body.upper_tokens is None) != (body.lower_tokens is None):
+            raise HTTPException(400, "上限和截斷後的長度要一起設定")
+        if any(service.running(t["id"]) for t in db.list_threads()):
+            raise HTTPException(409, "有回覆正在產生，稍後再試")
+        try:
+            return service.set_context(body.upper_tokens, body.lower_tokens)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
 
     # ---- 前端 ----
     @app.get("/")

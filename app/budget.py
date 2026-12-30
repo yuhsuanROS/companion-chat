@@ -9,7 +9,7 @@ soft 和 hard 之間是緩衝：摘要服務暫時失敗時，聊天可以繼續
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from .config import Config, ModelConfig, ModelSpec
 from .providers.base import Usage
@@ -64,6 +64,31 @@ def compute_limits(cfg: Config) -> Limits:
                   retrieval=retrieval,
                   output_reserve=model.max_output_tokens or spec.max_output_tokens or 0,
                   capacity=capacity)
+
+
+# 介面上的檔位。數字是整包輸入的上限／截斷後的長度
+PRESETS = [
+    {"key": "lean", "label": "精簡", "upper_tokens": 64_000, "lower_tokens": 32_000},
+    {"key": "balanced", "label": "平衡", "upper_tokens": 120_000, "lower_tokens": 60_000},
+    {"key": "standard", "label": "標準", "upper_tokens": 240_000, "lower_tokens": 120_000},
+]
+MIN_LOWER = 8_000
+
+
+def ceiling(cfg: Config) -> int | None:
+    """upper_tokens 最多能設多少：模型放得下、且不觸發加價的長度。規格未知時回傳 None。"""
+    lim = compute_limits(replace(cfg, context=replace(cfg.context, upper_tokens=10**9, lower_tokens=1)))
+    return lim.hard if lim.capacity is not None else None
+
+
+def check_thresholds(cfg: Config, upper: int, lower: int) -> None:
+    if lower < MIN_LOWER:
+        raise ValueError(f"截斷後的長度至少要 {MIN_LOWER:,}")
+    if upper <= lower:
+        raise ValueError("上限必須大於截斷後的長度")
+    top = ceiling(cfg)
+    if top is not None and upper > top:
+        raise ValueError(f"上限最多 {top:,}（模型 {cfg.model.name} 的視窗與加價門檻）")
 
 
 def cost_usd(spec: ModelSpec, u: Usage, ttl_12h: bool = False) -> float:

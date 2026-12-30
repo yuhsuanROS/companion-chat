@@ -514,3 +514,54 @@ def test_summary_and_request_api(tmp_path):
         assert len(reqs) == 30 and client.get(f"/api/requests/{reqs[0]['id']}").json()["verified"]
         info = client.get(f"/api/threads/{tid}").json()
         assert 0 < info["context_estimate"] <= info["limits"]["hard"]
+
+
+# ---------- 介面上改門檻 ----------
+def test_context_thresholds_from_ui(tmp_path):
+    from fastapi.testclient import TestClient
+    from app.main import create_app
+    spec = ModelSpec(context_window=1_050_000, max_input_tokens=922_000, surcharge_threshold=272_000)
+    cfg, db, p, _ = make(tmp_path, spec=spec, upper_tokens=240_000, lower_tokens=120_000,
+                         summary_budget_tokens=30_000)
+    db.close()
+    with TestClient(create_app(cfg, p, HashEmbedder())) as client:
+        s = client.get("/api/settings/context").json()
+        assert s["upper_tokens"] == 240_000 and not s["custom"] and s["max_upper"] == 258_400
+        assert [x["key"] for x in s["presets"]] == ["lean", "balanced", "standard"]
+        for bad in ({"upper_tokens": 60_000, "lower_tokens": 60_000}, {"upper_tokens": 300_000, "lower_tokens": 1000},
+                    {"upper_tokens": 300_000, "lower_tokens": 100_000}, {"upper_tokens": 50_000}):
+            assert client.put("/api/settings/context", json=bad).status_code == 400
+        s = client.put("/api/settings/context", json={"upper_tokens": 120_000, "lower_tokens": 60_000}).json()
+        assert s["custom"] and s["limits"]["soft"] == 120_000 and s["limits"]["summary"] == 20_000
+        assert client.app.state.service.summarizer.budget == 20_000
+    # 重開之後仍然有效
+    cfg2, db2, p2, svc2 = make(tmp_path, spec=spec, upper_tokens=240_000, lower_tokens=120_000)
+    assert svc2.limits.soft == 120_000 and svc2.context_settings()["default"]["upper_tokens"] == 240_000
+    assert svc2.set_context(None, None)["upper_tokens"] == 240_000 and db2.get_setting("context") is None
+
+
+def test_lowering_threshold_mid_conversation(tmp_path, monkeypatch):
+    monkeypatch.setattr("app.budget.MIN_LOWER", 500)
+    cfg, db, p, svc = make(tmp_path, upper_tokens=6000, lower_tokens=3000)
+    tid = db.create_thread("t")
+
+    async def run():
+        for i in range(60):
+            await say(svc, tid, f"{i}" + "內容" * 30)
+        before = snapshot(db)
+        svc.set_context(2000, 1000)
+        for i in range(20):
+            assert (await say(svc, tid, f"之後{i}" + "內容" * 30))["type"] == "done"
+        assert snapshot(db)[:len(before)] == before
+    asyncio.run(run())
+    assert db.list_requests(tid, 1)[0]["estimate"] <= 2000
+    assert_covered(db, tid)
+
+
+def test_saved_threshold_too_big_for_new_model(tmp_path, monkeypatch):
+    monkeypatch.setattr("app.budget.MIN_LOWER", 500)
+    cfg, db, p, svc = make(tmp_path)
+    svc.set_context(2900, 1400)
+    db.close()
+    _, db2, _, svc2 = make(tmp_path, spec=ModelSpec(context_window=2000), max_output=200)
+    assert svc2.limits.soft <= svc2.limits.hard < 2000      # 存的值放不下，改用設定檔並自動縮小

@@ -1,5 +1,5 @@
 // 最小的 service worker：讓網頁可以「加到主畫面」。只快取外殼，API 一律走網路。
-const CACHE = "shell-v3";
+const CACHE = "shell-v4";
 const SHELL = ["/", "/static/style.css", "/static/app.js", "/static/icon.svg", "/static/manifest.webmanifest"];
 self.addEventListener("install", (e) => e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting())));
 self.addEventListener("activate", (e) => e.waitUntil(

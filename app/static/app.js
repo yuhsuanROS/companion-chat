@@ -344,6 +344,7 @@ async function openUsage() {
     if (reqs.length) html += `<h4>每輪實際送出的內容（點一列查看）</h4><table><tr><th>時間</th><th>估計</th><th>實際</th><th>快取讀</th><th>輸出</th><th>費用</th></tr>` +
       reqs.map((r) => `<tr class="link" data-req="${r.id}"><td>${fmtDate(r.created_at, true)}${r.status === "failed" ? " ✕" : ""}</td><td>${k(r.estimate)}</td><td>${r.input_tokens == null ? "-" : k(r.input_tokens)}</td><td>${k(r.cached_tokens)}</td><td>${k(r.output_tokens)}</td><td>${usd(r.cost_usd)}</td></tr>`).join("") + `</table>`;
   }
+  html += `<h4>上下文長度</h4><div id="ctx-settings" class="small">載入中…</div>`;
   html += `<h4>累計 token</h4><table><tr><th></th><th>輸入</th><th>快取讀</th><th>快取寫</th><th>輸出</th><th>費用</th></tr>
     <tr><td>聊天</td><td>${k(u.chat.input)}</td><td>${k(u.chat.cached)}</td><td>${k(u.chat.cache_write)}</td><td>${k(u.chat.output)}</td><td>${usd(u.chat.cost)}</td></tr>
     <tr><td>摘要</td><td>${k(u.summary.input)}</td><td>${k(u.summary.cached)}</td><td>${k(u.summary.cache_write)}</td><td>${k(u.summary.output)}</td><td>${usd(u.summary.cost)}</td></tr></table>`;
@@ -353,8 +354,42 @@ async function openUsage() {
     u.recent.map((r) => `<tr><td>${fmtDate(r.created_at, true)}</td><td>${r.kind === "chat" ? "聊天" : "摘要"}</td><td>${k(r.input_tokens)}</td><td>${k(r.cached_tokens)}</td><td>${k(r.output_tokens)}</td><td>${usd(r.cost)}</td></tr>`).join("") + `</table>`;
   html += `<p class="small">費用依模型規格表的單價估算，請以 OpenAI 帳單為準。</p>`;
   body.innerHTML = html;
+  renderContextSettings().catch((e) => ($("#ctx-settings").textContent = e.message));
   body.querySelectorAll("[data-req]").forEach((el) => (el.onclick = () =>
     openRequest(el.dataset.req).catch((e) => (body.textContent = e.message))));
+}
+
+// 上下文門檻：檔位或自訂。數字越大，逐字記得的近期對話越多，每輪也越貴
+async function renderContextSettings() {
+  const box = $("#ctx-settings");
+  const s = await api("/api/settings/context");
+  const match = s.presets.find((p) => p.upper_tokens === s.upper_tokens && p.lower_tokens === s.lower_tokens);
+  const opts = s.presets.map((p) => `<label class="opt"><input type="radio" name="ctxp" value="${p.key}" ${match === p ? "checked" : ""}>
+      ${p.label}（${k(p.upper_tokens)} / ${k(p.lower_tokens)}）</label>`).join("") +
+    `<label class="opt"><input type="radio" name="ctxp" value="custom" ${match ? "" : "checked"}> 自訂</label>`;
+  box.innerHTML = `<div>每輪最多送出 ${k(s.upper_tokens)}，超過時把較舊的對話換成摘要，降到 ${k(s.lower_tokens)}。數字越大，角色逐字記得的近期對話越多，每輪也越貴。</div>
+    <div class="opts">${opts}</div>
+    <div class="custom-row" ${match ? "hidden" : ""}>上限 <input id="ctx-upper" type="number" inputmode="numeric" step="1000" value="${s.upper_tokens}">
+      截斷後 <input id="ctx-lower" type="number" inputmode="numeric" step="1000" value="${s.lower_tokens}"></div>
+    <div>${s.max_upper ? `目前的模型上限最多 ${k(s.max_upper)}。` : ""}設定檔的預設是 ${k(s.default.upper_tokens)} / ${k(s.default.lower_tokens)}。
+      調低後，下一輪會先整理一次較早的對話，原文都會保留。</div>
+    <div class="row-btns"><button class="pill" id="ctx-save">套用</button>${s.custom ? `<button class="pill ghost" id="ctx-reset">回到預設</button>` : ""}</div>
+    <div id="ctx-msg"></div>`;
+  const custom = box.querySelector(".custom-row");
+  box.querySelectorAll("[name=ctxp]").forEach((r) => (r.onchange = () => (custom.hidden = r.value !== "custom")));
+  const save = async (payload) => {
+    try {
+      await api("/api/settings/context", { method: "PUT", body: JSON.stringify(payload) });
+      openUsage();
+    } catch (e) { $("#ctx-msg").innerHTML = `<span class="warn">${esc(e.message)}</span>`; }
+  };
+  $("#ctx-save").onclick = () => {
+    const v = box.querySelector("[name=ctxp]:checked").value;
+    const p = s.presets.find((x) => x.key === v);
+    save(p ? { upper_tokens: p.upper_tokens, lower_tokens: p.lower_tokens }
+           : { upper_tokens: Math.round(+$("#ctx-upper").value), lower_tokens: Math.round(+$("#ctx-lower").value) });
+  };
+  if (s.custom) $("#ctx-reset").onclick = () => save({});
 }
 
 const BLOCKS = { persona: "角色設定", core_memory: "核心記憶", summary: "摘要", note: "系統註記", recent: "近期原文",

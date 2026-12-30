@@ -101,3 +101,9 @@ h5 { margin: 10px 0 4px; font-size: 13px; }
 details { margin: 8px 0; } summary { cursor: pointer; font-size: 14px; padding: 4px 0; }
 pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; font-size: 13px; line-height: 1.5; margin: 0 0 6px;
   padding: 8px 10px; background: var(--surface-2); border-radius: 10px; }
+.opts { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 8px 0; }
+.opt { display: flex; align-items: center; gap: 4px; font-size: 14px; color: var(--text); }
+.custom-row { display: flex; align-items: center; gap: 6px; margin: 6px 0; flex-wrap: wrap; }
+.custom-row input { width: 7.5em; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--text); font: inherit; }
+.row-btns { display: flex; gap: 8px; margin: 8px 0 4px; }
+.pill.ghost { background: var(--surface-2); color: var(--text); }

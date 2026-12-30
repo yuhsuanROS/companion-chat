@@ -121,6 +121,11 @@ CREATE TABLE IF NOT EXISTS requests (          -- 每次聊天請求實際送出
 );
 CREATE INDEX IF NOT EXISTS idx_requests_thread ON requests(thread_id, id);
 
+CREATE TABLE IF NOT EXISTS settings (          -- 在介面上改的設定，蓋過 config.toml
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS blobs (             -- 人設、記憶、摘要、檢索片段的內容；相同內容只存一份
     hash  TEXT PRIMARY KEY,
     data  BLOB NOT NULL                        -- zlib 壓縮的 UTF-8
@@ -357,6 +362,18 @@ class DB:
                 if cur.rowcount != 1:
                     raise RuntimeError(f"摘要 {old} 已經被取代")
             return new_ids
+
+    # ---- 介面設定 ----
+    def get_setting(self, key: str):
+        r = self.one("SELECT value FROM settings WHERE key=?", (key,))
+        return json.loads(r["value"]) if r else None
+
+    def set_setting(self, key: str, value) -> None:
+        if value is None:
+            self.x("DELETE FROM settings WHERE key=?", (key,))
+        else:
+            self.x("INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                   (key, json.dumps(value)))
 
     # ---- 實際送出的內容 ----
     def put_blob(self, text: str) -> str:
