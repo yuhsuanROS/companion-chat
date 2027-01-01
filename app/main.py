@@ -18,7 +18,7 @@ from .chat import ChatService
 from .config import Config, load_config
 from .db import DB, BranchError
 from .embed import Embedder
-from .providers import Provider, make_provider
+from .providers import Provider
 from .retrieval import make_retrieval
 from .summary import SummaryError
 
@@ -44,6 +44,11 @@ class ContextSettings(BaseModel):
     lower_tokens: int | None = None
 
 
+class ModelChoice(BaseModel):
+    key: str | None = None            # 不給 = 回到 config.toml 的 [model]
+    effort: str | None = None         # 不給 = 用那個選項的預設
+
+
 class SendBody(BaseModel):
     content: str = ""
     images: list[str] = []
@@ -59,8 +64,7 @@ def create_app(cfg: Config | None = None, provider: Provider | None = None,
     cfg = cfg or load_config()
     db = DB(cfg.db_path)
     retrieval = make_retrieval(cfg, db, embedder)
-    summary_provider = make_provider(cfg.summary_model) if cfg.summary_model and provider is None else None
-    service = ChatService(cfg, db, provider or make_provider(cfg.model), retrieval, summary_provider)
+    service = ChatService(cfg, db, provider, retrieval)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -314,13 +318,27 @@ def create_app(cfg: Config | None = None, provider: Provider | None = None,
         return service.context_settings()
 
     @app.put("/api/settings/context")
-    def put_context_settings(body: ContextSettings):
+    async def put_context_settings(body: ContextSettings):
         if (body.upper_tokens is None) != (body.lower_tokens is None):
             raise HTTPException(400, "上限和截斷後的長度要一起設定")
-        if any(service.running(t["id"]) for t in db.list_threads()):
-            raise HTTPException(409, "有回覆正在產生，稍後再試")
+        if service.busy():
+            raise HTTPException(409, "有回覆或摘要正在產生，稍後再試")
         try:
             return service.set_context(body.upper_tokens, body.lower_tokens)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+
+    # ---- 模型與推理強度 ----
+    @app.get("/api/settings/model")
+    def get_model_settings():
+        return service.model_settings()
+
+    @app.put("/api/settings/model")
+    async def put_model_settings(body: ModelChoice):
+        if service.busy():
+            raise HTTPException(409, "有回覆或摘要正在產生，稍後再試")
+        try:
+            return service.set_model(body.key, body.effort)
         except ValueError as e:
             raise HTTPException(400, str(e))
 

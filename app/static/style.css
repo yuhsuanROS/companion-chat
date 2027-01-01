@@ -126,3 +126,6 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; font-size: 
 .custom-row input { width: 7.5em; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--text); font: inherit; }
 .row-btns { display: flex; gap: 8px; margin: 8px 0 4px; }
 .pill.ghost { background: var(--surface-2); color: var(--text); }
+.opts.col { flex-direction: column; gap: 8px; }
+.opt.off { opacity: .55; }
+.custom-row select { padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--text); font: inherit; }

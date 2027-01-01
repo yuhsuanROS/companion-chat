@@ -23,7 +23,7 @@ host = '127.0.0.1'
 port = 8765
 
 [model]
-# provider: "openai_responses"（正式）、"openai_chat"（OpenAI 相容的本地模型）、"fake"（測試）
+# provider: "openai_responses"（正式）、"openai_chat"（OpenAI 相容：DeepSeek、Kimi、本地模型等）、"fake"（測試）
 provider = 'openai_responses'
 name = 'gpt-6-sol'
 reasoning_effort = 'high'
@@ -32,6 +32,8 @@ reasoning_summary = ''
 base_url = 'https://api.openai.com/v1'
 # API key 建議用環境變數 OPENAI_API_KEY；也可以寫在這裡（這個檔案不會送到手機）
 api_key = ''
+# 金鑰放在別的環境變數時打開，例如 'DEEPSEEK_API_KEY'
+# api_key_env = 'OPENAI_API_KEY'
 max_output_tokens = 32000
 timeout_seconds = 600
 # 送進模型的角色名稱：人設放 system，長期記憶與摘要放 developer
@@ -42,6 +44,14 @@ cache_breakpoint = { mode = 'explicit', ttl = '12h' }
 # 原樣合併進 Responses API 請求的額外欄位（快取設定放這裡，日後 API 改名不用改程式）
 [model.extra_body]
 prompt_cache_options = { mode = 'explicit', ttl = '12h' }
+
+# 介面上可以選的模型。GPT、DeepSeek V4.1 Flash、Kimi K3.2 Flash 已經內建（見 app/models.toml），
+# 只要設好環境變數 OPENAI_API_KEY / DEEPSEEK_API_KEY / MOONSHOT_API_KEY 就能選。其他模型照這樣加：
+# [options.my-model]
+# provider = 'openai_chat'
+# base_url = 'http://127.0.0.1:11434/v1'
+# name = 'my-model'
+# api_key_env = 'MY_API_KEY'    # 本機模型不用寫
 
 # 摘要要用不同的模型時才打開，只寫和 [model] 不同的欄位。
 # 換到別的服務（provider 或 base_url 不同）時，要在這裡另外填 api_key

@@ -109,13 +109,10 @@ def backup(dest: Path):
 
 def make_service(db=None, provider=None, embedder=None):
     from .chat import ChatService
-    from .providers import make_provider
     from .retrieval import make_retrieval
     cfg = load_config()
     db = db or DB(cfg.db_path)
-    summary_provider = make_provider(cfg.summary_model) if cfg.summary_model and provider is None else None
-    return ChatService(cfg, db, provider or make_provider(cfg.model), make_retrieval(cfg, db, embedder),
-                       summary_provider)
+    return ChatService(cfg, db, provider, make_retrieval(cfg, db, embedder))
 
 
 async def compact(thread_id: int, svc=None):

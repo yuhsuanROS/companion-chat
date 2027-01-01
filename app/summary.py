@@ -76,9 +76,14 @@ RecordUsage = Callable[[int, Usage, str], int]
 class Summarizer:
     def __init__(self, cfg: Config, db: DB, ctx: ContextBuilder, provider: Provider, budget: int,
                  record_usage: RecordUsage):
-        self.cfg, self.db, self.ctx, self.provider = cfg, db, ctx, provider
-        self.budget = budget
+        self.cfg, self.db, self.ctx = cfg, db, ctx
         self.record_usage = record_usage
+        self.configure(provider, budget)
+
+    def configure(self, provider: Provider, budget: int):
+        """設定摘要用的模型與一次能讀的長度；換模型後要再呼叫一次。"""
+        cfg = self.cfg
+        self.provider, self.budget = provider, budget
         model = cfg.summary_model or cfg.model
         capacity = input_capacity(model, cfg.spec(model.name), cfg.context.safety_margin)
         self.chunk_tokens = cfg.context.summary_chunk_tokens

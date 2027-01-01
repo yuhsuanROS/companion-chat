@@ -58,7 +58,8 @@ class ContextLengthError(ProviderError):
 
 
 _LENGTH_HINTS = ("context_length_exceeded", "maximum context length", "exceeds the context window",
-                 "exceed_context_size", "exceeds the available context size", "context length exceeded")
+                 "exceed_context_size", "exceeds the available context size", "context length exceeded",
+                 "exceeded model token limit")
 
 
 def api_error(message: str, usage: Usage | None = None) -> ProviderError:

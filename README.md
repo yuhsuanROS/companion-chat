@@ -16,7 +16,7 @@
    └─ SQLite + images/ （config.toml 的 data_dir）
    │
    ▼
-OpenAI Responses API（gpt-6-sol，reasoning high，12h explicit 快取）
+模型 API：OpenAI（預設 gpt-6-sol）、DeepSeek、Kimi 或任何 OpenAI 相容服務，介面上可切換
 ```
 
 每一輪送出的那一包：
@@ -48,6 +48,7 @@ OpenAI Responses API（gpt-6-sol，reasoning high，12h explicit 快取）
 | F12 多條對話串 | 左上角選單新開、切換；點標題改名。每條有自己的歷史、摘要、截斷進度 |
 | F13 圖片 | 可一次附多張；存在 `images/`，和文字一起送給模型，也留在歷史裡 |
 | 編輯與重新生成 | 每則訊息下方可以複製文字、編輯自己的訊息、重新生成角色的回覆，並用「‹ 1 / 2 ›」切換版本，見「編輯、重新生成與版本」 |
+| 選模型 | 在介面上切換模型與推理強度，見「選模型與推理強度」 |
 | F14 檢索 | 見下方「檢索怎麼運作」 |
 
 ## Token 預算
@@ -207,15 +208,46 @@ tailscale serve --bg 8765
 
 每條對話串各一份 `.md`（好讀）和 `.json`。JSON 裡的 `pairs` 依原順序把「使用者 → 角色」配成一組，連續同一方的訊息會合併，之後微調本地模型可以直接用。
 
-## 換模型（可攜性）
+## 選模型與推理強度
 
-`config.toml` 的 `[model]`：
+右上角用量頁的「模型」可以直接切換，下一則訊息起生效，重開後也會記得。對話、摘要和記憶都沿用。內建的選項：
 
-- `provider = "openai_responses"`：正式使用。
-- `provider = "openai_chat"`，`base_url` 指向本地伺服器（如 `http://127.0.0.1:8080/v1`）：OpenAI 相容的本地模型。
-- `provider = "fake"`：不花錢的假模型，測試介面用。
+| 模型 | 金鑰的環境變數 | 可選的推理強度 |
+| --- | --- | --- |
+| `config.toml` 的 `[model]`（預設 `gpt-6-sol`） | `OPENAI_API_KEY` | 依模型 |
+| GPT-6.3 Astra、GPT-6.2 Sol | `OPENAI_API_KEY` | 低～最高 |
+| GPT-6.1 Terra、GPT-6 Luna | `OPENAI_API_KEY` | 關閉～最高 |
+| DeepSeek V4.1 Flash | `DEEPSEEK_API_KEY` | 關閉、低、高、最高 |
+| Kimi K3.2 Flash | `MOONSHOT_API_KEY` | 低～最高（不能關閉） |
 
-換模型時，請確認 `app/models.toml` 或 `config.toml` 的 `[models.*]` 有它的視窗大小，歷史和摘要會直接沿用。
+設好環境變數（Windows 用 `setx DEEPSEEK_API_KEY "sk-..."`）並重新啟動，那個選項就可以選。金鑰只留在伺服器，不會送到瀏覽器。
+
+**要用其他模型**，在 `config.toml` 加一段就會出現在選單裡。只要是 OpenAI 相容的 API 都可以，例如 OpenRouter、Ollama、llama.cpp、vLLM：
+
+```toml
+[options.my-model]
+provider = 'openai_chat'
+base_url = 'http://127.0.0.1:11434/v1'
+name = 'my-model'
+# api_key_env = 'MY_API_KEY'             # 雲端服務才需要
+# max_tokens_field = 'max_completion_tokens'  # 有些服務的輸出上限用這個欄位
+
+[models.'my-model']
+context_window = 131072                  # 不寫就不知道上限，只用 [context] 的門檻
+# reasoning_efforts = ['low', 'medium', 'high']  # 支援推理強度才寫，介面上就能選
+# vision = false                         # 看不懂圖片時，附圖改成文字註記
+# input = 0.0                            # 單價，每百萬 tokens 的美元
+# output = 0.0
+```
+
+- **換到別家服務，角色設定、記憶和對話內容就會送到那一家。** 介面上套用前會提醒。
+- 快取不能跨模型共用，換模型後的第一則要重新處理整包輸入，會比較貴。
+- 摘要預設跟著聊天模型走；設了 `[summary_model]` 就固定用那個。
+- 回覆因為長度上限或服務中斷而沒寫完時，會當成失敗並可重送，不會存下半截。推理強度開得很高時如果常遇到，調高 `max_output_tokens`。
+- 模型的思考內容預設不顯示；想看就把 `reasoning_summary` 設成 `'auto'`。
+- DeepSeek 的費用用尖峰價估算，離峰時實際只要一半。
+
+內建選項寫在 `app/models.toml`。要修改或隱藏，在 `config.toml` 用同樣的名稱覆蓋，例如 `[options.kimi-flash]` 加 `enabled = false`。Kimi 的中國站帳號要把 `base_url` 改成 `https://api.moonshot.cn/v1`。
 
 新增其他 API 只要在 `app/providers/` 實作一個有 `stream()` 的類別。
 
@@ -226,7 +258,7 @@ pip install pytest
 python -m pytest -q
 ```
 
-用假模型和不需下載模型的雜湊 embedding 跑完整流程。`test_v0.py`：聊天、組裝順序與兩個快取斷點、錯誤與重送、分塊截斷＋摘要＋建索引、[5] 的位置與命中、記憶檔變動時的增量更新、圖片、多串、匯入時自動摘要（含分支與附圖）、匯出、備份、Responses API 串流解析與斷點欄位。`test_context.py`：預算計算、數千輪對話、摘要失敗與中斷、壓縮不走樣、送出內容的重建、舊資料庫升級。`test_versions.py`：編輯、重新生成、切換版本，以及它們和摘要、檢索的配合。
+用假模型和不需下載模型的雜湊 embedding 跑完整流程。`test_v0.py`：聊天、組裝順序與兩個快取斷點、錯誤與重送、分塊截斷＋摘要＋建索引、[5] 的位置與命中、記憶檔變動時的增量更新、圖片、多串、匯入時自動摘要（含分支與附圖）、匯出、備份、Responses API 串流解析與斷點欄位。`test_context.py`：預算計算、數千輪對話、摘要失敗與中斷、壓縮不走樣、送出內容的重建、舊資料庫升級。`test_models.py`：選模型與推理強度、金鑰不會送到別的服務、DeepSeek／Kimi 的請求格式與串流解析。`test_versions.py`：編輯、重新生成、切換版本，以及它們和摘要、檢索的配合。
 
 假模型只能驗證流程。摘要寫得好不好，要用真的模型看過才知道。
 

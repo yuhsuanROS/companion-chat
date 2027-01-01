@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Callable
 
 import httpx
 
@@ -60,7 +60,8 @@ class OpenAIResponsesProvider:
                  reasoning_summary: str = "", max_output_tokens: int | None = None,
                  extra_body: dict | None = None, timeout: float = 600,
                  cache_breakpoint: dict | None = None,
-                 transport: httpx.AsyncBaseTransport | None = None):
+                 transport: httpx.AsyncBaseTransport | None = None,
+                 fit_effort: Callable[[str], str] = str):
         self.model_name = model
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
@@ -71,9 +72,10 @@ class OpenAIResponsesProvider:
         self.timeout = timeout
         self.cache_breakpoint = cache_breakpoint or {}
         self.transport = transport
+        self.fit_effort = fit_effort
 
     def build_body(self, messages: list[ChatMessage], reasoning_effort: str | None) -> dict:
-        reasoning: dict[str, Any] = {"effort": reasoning_effort or self.reasoning_effort}
+        reasoning: dict[str, Any] = {"effort": self.fit_effort(reasoning_effort or self.reasoning_effort)}
         if self.reasoning_summary:
             reasoning["summary"] = self.reasoning_summary
         body: dict[str, Any] = {

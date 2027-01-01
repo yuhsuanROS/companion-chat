@@ -13,11 +13,13 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any
 
+import httpx
+
 from .budget import PRESETS, BudgetError, ceiling, check_thresholds, compute_limits, cost_usd
-from .config import Config
+from .config import Config, ModelConfig
 from .context import ContextBuilder, FixedBlocks
 from .db import DB, now_utc
-from .providers import ChatMessage, ContextLengthError, Provider, ProviderError, Usage
+from .providers import ChatMessage, ContextLengthError, Provider, ProviderError, Usage, fit_effort, make_provider
 from .retrieval import RetrievalIndex
 from .summary import Summarizer
 from .tokens import estimate_message
@@ -82,21 +84,23 @@ def digest(messages: list[ChatMessage]) -> str:
 
 
 class ChatService:
-    def __init__(self, cfg: Config, db: DB, provider: Provider, retrieval: "RetrievalIndex | None" = None,
+    def __init__(self, cfg: Config, db: DB, provider: Provider | None = None,
+                 retrieval: "RetrievalIndex | None" = None,
                  summary_provider: Provider | None = None):
         self.cfg = cfg
         self.db = db
-        self.provider = provider
         self.retrieval = retrieval
         self.ctx = ContextBuilder(cfg, db)
         self.defaults = (cfg.context.upper_tokens, cfg.context.lower_tokens)   # config.toml 的值
-        saved = db.get_setting("context")
-        if saved:
-            try:
-                check_thresholds(cfg, saved["upper_tokens"], saved["lower_tokens"])
-                cfg.context = replace(cfg.context, **saved)
-            except (ValueError, KeyError, TypeError) as e:
-                log.warning("介面上設定的上下文門檻不適用目前的模型，改用 config.toml 的值：%s", e)
+        self.options = {"default": cfg.model, **cfg.options}    # 介面上可以選的模型；default 是 config.toml 的 [model]
+        self.model_key = "default"
+        if provider is None:      # 有指定 provider（測試）時，就不套用介面上選過的模型
+            self._restore_model()
+            provider = make_provider(cfg.model, cfg.spec(cfg.model.name))
+            if cfg.summary_model and summary_provider is None:
+                summary_provider = make_provider(cfg.summary_model, cfg.spec(cfg.summary_model.name))
+        self.provider = provider
+        self._load_thresholds()
         self.limits = compute_limits(cfg)
         self.summary_provider = summary_provider or provider
         self.summarizer = Summarizer(cfg, db, self.ctx, self.summary_provider, self.limits.summary,
@@ -107,6 +111,10 @@ class ChatService:
                         "可在 config.toml 加上 [models.\"%s\"]", cfg.model.name, cfg.model.name)
         self.jobs: dict[int, Job] = {}
         self._tasks: set[asyncio.Task] = set()
+
+    def busy(self) -> bool:
+        """有回覆或摘要正在進行。這時不能換模型或改門檻，不然用量會記到別的模型上。"""
+        return any(not j.done for j in self.jobs.values()) or any(x.locked() for x in self._locks.values())
 
     def running(self, thread_id: int) -> Job | None:
         job = self.jobs.get(thread_id)
@@ -219,7 +227,70 @@ class ChatService:
             m["versions"] = versions[m["id"]]
         return messages
 
+    # ---- 模型與推理強度（介面上可以選）----
+    def _pick_model(self, key: str, effort: str | None) -> ModelConfig:
+        if key not in self.options:
+            raise ValueError(f"沒有這個模型選項：{key}")
+        model = self.options[key]
+        if effort is None or effort == model.reasoning_effort:
+            return model
+        if effort not in self.cfg.spec(model.name).reasoning_efforts:
+            raise ValueError(f"{model.name} 不支援推理強度 {effort}")
+        return replace(model, reasoning_effort=effort)
+
+    def _restore_model(self):
+        saved = self.db.get_setting("model")
+        if not saved:
+            return
+        try:
+            self.cfg.model = self._pick_model(saved["key"], saved.get("effort"))
+            self.model_key = saved["key"]
+        except (ValueError, KeyError, TypeError) as e:
+            log.warning("介面上選的模型已經不能用，改用 config.toml 的 [model]：%s", e)
+
+    def model_settings(self) -> dict:
+        def info(key: str, m: ModelConfig) -> dict:
+            spec = self.cfg.spec(m.name)
+            efforts = spec.reasoning_efforts
+            return {"key": key, "name": m.name, "label": spec.label or m.name,
+                    "service": httpx.URL(m.base_url).host if m.provider != "fake" else "", "efforts": efforts,
+                    "effort": fit_effort(m.reasoning_effort, efforts) if efforts else None,
+                    "missing_key": m.missing_key, "input": spec.input, "output": spec.output}
+        options = [info(k, m) for k, m in self.options.items()]
+        current = info(self.model_key, self.cfg.model)
+        return {"options": options, "key": self.model_key, "effort": current["effort"],
+                "custom": self.db.get_setting("model") is not None,
+                "summary_model": self.cfg.summary_model.name if self.cfg.summary_model else None}
+
+    def set_model(self, key: str | None, effort: str | None = None) -> dict:
+        """換模型，下一輪生效。對話、摘要和記憶都沿用。key 給 None 就回到 config.toml 的 [model]。"""
+        model = self._pick_model(key or "default", effort)
+        if model.missing_key:
+            raise ValueError(f"要先在伺服器設定環境變數 {model.missing_key}，再重新啟動")
+        provider = make_provider(model, self.cfg.spec(model.name))
+        compute_limits(replace(self.cfg, model=model))      # 放不下就在這裡拋出例外，什麼都還沒改
+        if self.summary_provider is self.provider:
+            self.summary_provider = provider
+        self.cfg.model, self.provider, self.model_key = model, provider, key or "default"
+        self.db.set_setting("model", {"key": key, "effort": effort} if key else None)
+        self._load_thresholds()
+        self.limits = compute_limits(self.cfg)
+        self.summarizer.configure(self.summary_provider, self.limits.summary)
+        return self.model_settings()
+
     # ---- 上下文門檻（介面上可以改）----
+    def _load_thresholds(self):
+        """套用介面上存的門檻；沒有、或目前的模型放不下，就用 config.toml 的值。"""
+        upper, lower = self.defaults
+        saved = self.db.get_setting("context")
+        if saved:
+            try:
+                check_thresholds(self.cfg, saved["upper_tokens"], saved["lower_tokens"])
+                upper, lower = saved["upper_tokens"], saved["lower_tokens"]
+            except (ValueError, KeyError, TypeError) as e:
+                log.warning("介面上設定的上下文門檻不適用目前的模型，改用 config.toml 的值：%s", e)
+        self.cfg.context = replace(self.cfg.context, upper_tokens=upper, lower_tokens=lower)
+
     def context_settings(self) -> dict:
         c = self.cfg.context
         upper, lower = c.upper_tokens, c.lower_tokens

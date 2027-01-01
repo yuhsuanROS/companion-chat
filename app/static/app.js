@@ -505,6 +505,7 @@ async function openUsage() {
     if (reqs.length) html += `<h4>每輪實際送出的內容（點一列查看）</h4><table><tr><th>時間</th><th>估計</th><th>實際</th><th>快取讀</th><th>輸出</th><th>費用</th></tr>` +
       reqs.map((r) => `<tr class="link" data-req="${r.id}"><td>${fmtDate(r.created_at, true)}${r.status === "failed" ? " ✕" : ""}</td><td>${k(r.estimate)}</td><td>${r.input_tokens == null ? "-" : k(r.input_tokens)}</td><td>${k(r.cached_tokens)}</td><td>${k(r.output_tokens)}</td><td>${usd(r.cost_usd)}</td></tr>`).join("") + `</table>`;
   }
+  html += `<h4>模型</h4><div id="model-settings" class="small">載入中…</div>`;
   html += `<h4>上下文長度</h4><div id="ctx-settings" class="small">載入中…</div>`;
   html += `<h4>累計 token</h4><table><tr><th></th><th>輸入</th><th>快取讀</th><th>快取寫</th><th>輸出</th><th>費用</th></tr>
     <tr><td>聊天</td><td>${k(u.chat.input)}</td><td>${k(u.chat.cached)}</td><td>${k(u.chat.cache_write)}</td><td>${k(u.chat.output)}</td><td>${usd(u.chat.cost)}</td></tr>
@@ -513,11 +514,48 @@ async function openUsage() {
     u.days.map((d) => `<tr><td>${d.day.slice(5)}</td><td>${d.n}</td><td>${k(d.input)}</td><td>${k(d.cached)}</td><td>${k(d.output)}</td><td>${usd(d.cost)}</td></tr>`).join("") + `</table>`;
   html += `<h4>最近的請求</h4><table><tr><th>時間</th><th>類型</th><th>輸入</th><th>快取讀</th><th>輸出</th><th>費用</th></tr>` +
     u.recent.map((r) => `<tr><td>${fmtDate(r.created_at, true)}</td><td>${r.kind === "chat" ? "聊天" : "摘要"}</td><td>${k(r.input_tokens)}</td><td>${k(r.cached_tokens)}</td><td>${k(r.output_tokens)}</td><td>${usd(r.cost)}</td></tr>`).join("") + `</table>`;
-  html += `<p class="small">費用依模型規格表的單價估算，請以 OpenAI 帳單為準。</p>`;
+  html += `<p class="small">費用依模型規格表的單價估算，請以服務商的帳單為準。</p>`;
   body.innerHTML = html;
+  renderModelSettings().catch((e) => ($("#model-settings").textContent = e.message));
   renderContextSettings().catch((e) => ($("#ctx-settings").textContent = e.message));
   body.querySelectorAll("[data-req]").forEach((el) => (el.onclick = () =>
     openRequest(el.dataset.req).catch((e) => (body.textContent = e.message))));
+}
+
+// 模型與推理強度。選單來自伺服器的 models.toml 與 config.toml；金鑰只留在伺服器
+const EFFORTS = { none: "關閉", minimal: "最低", low: "低", medium: "中", high: "高", xhigh: "很高", max: "最高" };
+async function renderModelSettings() {
+  const box = $("#model-settings");
+  const s = await api("/api/settings/model");
+  const cur = s.options.find((o) => o.key === s.key);
+  box.innerHTML = `<div class="opts col">` + s.options.map((o) => `<label class="opt${o.missing_key ? " off" : ""}">
+      <input type="radio" name="model" value="${esc(o.key)}" ${o.key === s.key ? "checked" : ""} ${o.missing_key ? "disabled" : ""}>
+      <span>${esc(o.label)}${o.key === "default" ? "（設定檔預設）" : ""}<span class="small"> ${o.missing_key ? `需要設定 ${esc(o.missing_key)}`
+        : o.input || o.output ? `輸入 $${o.input} · 輸出 $${o.output}` : ""}</span></span></label>`).join("") + `</div>
+    <div class="custom-row"><label for="effort">推理強度</label> <select id="effort"></select></div>
+    <div>價格是每百萬 tokens 的美元。下一則訊息起生效，對話、摘要和記憶都沿用；換模型後第一則要重建快取，會比較貴。</div>
+    <div id="model-privacy"></div>
+    ${s.summary_model ? `<div>摘要固定用 ${esc(s.summary_model)}，不受這裡影響。</div>` : ""}
+    <div class="row-btns"><button class="pill" id="model-save">套用</button></div><div id="model-msg"></div>`;
+  const pick = () => s.options.find((o) => o.key === box.querySelector("[name=model]:checked").value);
+  const sync = () => {
+    const o = pick(), sel = $("#effort"), on = o === cur ? s.effort : o.effort;
+    sel.innerHTML = o.efforts.length ? o.efforts.map((e) => `<option value="${esc(e)}" ${e === on ? "selected" : ""}>${EFFORTS[e] || esc(e)}</option>`).join("")
+      : `<option value="">依設定檔</option>`;
+    sel.disabled = !o.efforts.length;
+    $("#model-privacy").innerHTML = o.service && o.service !== cur.service
+      ? `<span class="warn">套用後，角色設定、記憶和對話內容會改送到 ${esc(o.service)}。</span>` : "";
+  };
+  box.querySelectorAll("[name=model]").forEach((r) => (r.onchange = sync));
+  sync();
+  $("#model-save").onclick = async () => {
+    const o = pick();
+    try {
+      await api("/api/settings/model", { method: "PUT", body: JSON.stringify({ key: o.key, effort: $("#effort").value || null }) });
+      await Promise.all([renderModelSettings(), renderContextSettings()]);
+      $("#model-msg").textContent = `已套用 ${o.label}`;
+    } catch (e) { $("#model-msg").innerHTML = `<span class="warn">${esc(e.message)}</span>`; }
+  };
 }
 
 // 上下文門檻：檔位或自訂。數字越大，逐字記得的近期對話越多，每輪也越貴

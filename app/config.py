@@ -25,11 +25,20 @@ class ModelConfig:
     # explicit 快取斷點的內容（加在 [2] 結尾與 [4] 結尾）；空 dict = 不放斷點（implicit 模式）
     cache_breakpoint: dict[str, Any] = field(default_factory=lambda: {"mode": "explicit", "ttl": "12h"})
     extra_body: dict[str, Any] = field(default_factory=dict)
-    use_env_key: bool = True
+    api_key_env: str | None = None     # 放金鑰的環境變數；None = OPENAI_API_KEY，空字串 = 不讀環境變數
+    max_tokens_field: str = "max_tokens"   # openai_chat 的輸出上限欄位；有些服務改名為 max_completion_tokens
 
     @property
     def resolved_api_key(self) -> str:
-        return self.api_key or (os.environ.get("OPENAI_API_KEY", "") if self.use_env_key else "")
+        env = "OPENAI_API_KEY" if self.api_key_env is None else self.api_key_env
+        return self.api_key or (os.environ.get(env, "") if env else "")
+
+    @property
+    def missing_key(self) -> str:
+        """需要金鑰卻沒設定時，回傳該設的環境變數名稱；否則空字串。本機模型可以不用金鑰。"""
+        if self.provider == "fake" or self.resolved_api_key:
+            return ""
+        return self.api_key_env or ("OPENAI_API_KEY" if self.provider == "openai_responses" else "")
 
     @property
     def ttl_12h(self) -> bool:
@@ -39,7 +48,10 @@ class ModelConfig:
 
 @dataclass
 class ModelSpec:
-    """模型的限制與單價。None = 不知道（不猜）。"""
+    """模型的限制、能力與單價。None 或空的 = 不知道（不猜）。"""
+    label: str = ""
+    reasoning_efforts: list[str] = field(default_factory=list)   # 可選的推理強度，由低到高
+    vision: bool = True                                          # False = 看不懂圖片，附圖改成文字註記
     context_window: int | None = None
     max_input_tokens: int | None = None
     max_output_tokens: int | None = None
@@ -97,6 +109,7 @@ class Config:
     retrieval: RetrievalConfig = field(default_factory=RetrievalConfig)
     summary_model: ModelConfig | None = None   # None = 摘要和聊天用同一個模型
     models: dict[str, ModelSpec] = field(default_factory=dict)
+    options: dict[str, ModelConfig] = field(default_factory=dict)   # 介面上可以選的模型；不含 [model] 本身
 
     def spec(self, name: str) -> ModelSpec:
         return self.models.get(name) or ModelSpec()
@@ -138,8 +151,37 @@ def _load_summary_model(chat: dict[str, Any], own: dict[str, Any]) -> ModelConfi
     if any(k in own and own[k] != chat.get(k, getattr(ModelConfig, k)) for k in ("provider", "base_url")):
         for k in ("api_key", "extra_body"):
             base.pop(k, None)
-        base.update(cache_breakpoint={}, use_env_key=False)
+        base.update(cache_breakpoint={}, api_key_env="", max_tokens_field=ModelConfig.max_tokens_field)
     return ModelConfig(**_pick(ModelConfig, {**base, **own}))
+
+
+def _service(raw: dict[str, Any]) -> tuple[str, str]:
+    return raw.get("provider", ModelConfig.provider), raw.get("base_url", ModelConfig.base_url).rstrip("/")
+
+
+def _load_options(chat: dict[str, Any], own: dict[str, Any]) -> dict[str, ModelConfig]:
+    """介面上可以選的模型：models.toml 內建的，加上 config.toml 的 [options.*]（同名就覆蓋欄位）。
+
+    和 [model] 同一個服務時沿用它的金鑰與快取設定；不同服務只沿用和服務無關的欄位，金鑰不會送錯地方。
+    """
+    builtin = tomllib.loads(MODELS_FILE.read_text(encoding="utf-8")).get("options", {})
+    out: dict[str, ModelConfig] = {}
+    for key in [*builtin, *(k for k in own if k not in builtin)]:
+        base, mine = builtin.get(key, {}), own.get(key, {})
+        if mine.get("enabled") is False:
+            continue
+        raw = {**base, **mine}
+        if not raw.get("name"):
+            raise ValueError(f"[options.{key}] 缺少 name（模型名稱）")
+        if _service(raw) == _service(chat):
+            raw = {**base, **chat, "name": raw["name"], **mine}
+        else:
+            shared = {k: chat[k] for k in ("reasoning_effort", "max_output_tokens", "timeout_seconds",
+                                           "persona_role") if k in chat}
+            raw = {"cache_breakpoint": {}, "api_key_env": "", **shared, **raw}
+        if (_service(raw), raw["name"]) != (_service(chat), chat.get("name", ModelConfig.name)):
+            out[key] = ModelConfig(**_pick(ModelConfig, raw))
+    return out
 
 
 def load_config(path: str | os.PathLike | None = None) -> Config:
@@ -170,6 +212,7 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
     cfg.context = ContextConfig(**_pick(ContextConfig, raw.get("context", {})))
     cfg.retrieval = RetrievalConfig(**_pick(RetrievalConfig, raw.get("retrieval", {})))
     cfg.models = _load_specs(raw, cfg.model.name)
+    cfg.options = _load_options(m, raw.get("options", {}))
     if not 0 <= cfg.context.safety_margin < 0.5:
         raise ValueError("context.safety_margin 必須在 0 到 0.5 之間")
     if cfg.context.lower_tokens >= cfg.context.upper_tokens:
